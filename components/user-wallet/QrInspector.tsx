@@ -40,6 +40,7 @@ import { formatLatency } from "@/lib/wallet/format";
 import { setLastQrPayload, useFeatureState } from "@/lib/features/feature-store";
 import { useI18n } from "@/components/i18n/I18nProvider";
 import CameraQrScanner from "@/components/payments/CameraQrScanner";
+import { decodeGalleryFile } from "@/components/QrCameraScanner";
 import type { QrIntegrityResult } from "@/lib/cv-forensics";
 
 export interface QrCheckResult {
@@ -91,17 +92,6 @@ interface ContextState {
   status: "idle" | "pending" | "done" | "failed";
   score: number | null;
   trace: AwsPipelineTrace | null;
-}
-
-interface DetectedBarcodeLike {
-  rawValue: string;
-}
-interface BarcodeDetectorLike {
-  detect(source: ImageBitmapSource): Promise<DetectedBarcodeLike[]>;
-}
-interface BarcodeDetectorCtor {
-  new (options?: { formats?: string[] }): BarcodeDetectorLike;
-  getSupportedFormats?: () => Promise<string[]>;
 }
 
 const VERDICT_STYLE: Record<QrVerdict, { box: string; icon: string; badge: string }> = {
@@ -339,31 +329,18 @@ export default function QrInspector({
     event.target.value = "";
     if (!file) return;
     setImageStatus("decoding");
-    const Detector = (window as unknown as { BarcodeDetector?: BarcodeDetectorCtor }).BarcodeDetector;
-    if (!Detector) {
-      setImageStatus("unsupported");
-      return;
-    }
     const started = nowMs();
     try {
-      const formats = Detector.getSupportedFormats ? await Detector.getSupportedFormats() : null;
-      if (formats && !formats.includes("qr_code")) {
-        setImageStatus("unsupported");
-        return;
-      }
-      const detector = new Detector({ formats: ["qr_code"] });
-      const bitmap = await createImageBitmap(file);
-      const codes = await detector.detect(bitmap);
-      bitmap.close();
-      const raw = codes.find((code) => code.rawValue)?.rawValue;
-      if (!raw) {
-        setImageStatus("not-found");
+      // Dùng bộ giải mã đa nền tảng (BarcodeDetector → dự phòng jsQR nhiều tỉ lệ cho iPhone Safari / Firefox).
+      const outcome = await decodeGalleryFile(file);
+      if (outcome.kind !== "hit") {
+        setImageStatus(outcome.kind === "decoder" ? "unsupported" : "not-found");
         return;
       }
       setImageMs(nowMs() - started);
       setImageStatus("decoded");
-      setPayload(raw);
-      void runInspection(raw, "image");
+      setPayload(outcome.raw);
+      void runInspection(outcome.raw, "image");
     } catch {
       setImageStatus("not-found");
     }

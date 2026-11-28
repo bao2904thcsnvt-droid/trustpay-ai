@@ -7,6 +7,7 @@ import type {
   TrustPayWalletState,
   WalletTransaction,
 } from "@/types/trustpay";
+import type { BankSyncEvent } from "@/lib/banking/bank-sync";
 import { applyBudgetReallocation, findBudget } from "@/lib/wallet/ledger";
 import { blacklistKeysFromRecipient, mergeBlacklist } from "@/lib/wallet/blacklist-patterns";
 import { MAX_BLACKLIST, MAX_SUBSCRIPTIONS, MAX_TICKETS, MAX_TRANSACTIONS } from "@/lib/wallet/wallet-schema";
@@ -91,6 +92,54 @@ export function recordRealTransfer(state: TrustPayWalletState, tx: WalletTransac
         )
       : state.budgets,
     transactions: upsertTransactionInList(state.transactions, { ...tx, status: "COMPLETED" }),
+  };
+}
+
+/** Mã chuẩn hóa cho giao dịch đồng bộ từ Webhook SePay / Casso (chống ghi trùng khi poll). */
+export function bankSyncTransactionId(txId: string): string {
+  const clean = txId.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 48);
+  return `SYNC-${clean || "EVT"}`;
+}
+
+/**
+ * Ghi nhận biến động số dư thật từ Webhook SePay / Casso vào lịch sử giao dịch thật.
+ * Chống trùng tuyệt đối theo `txId`; chỉ cộng ngân sách chi tiêu khi là giao dịch tiền ra (`deltaAmount < 0`).
+ */
+export function recordBankSyncTransaction(state: TrustPayWalletState, event: BankSyncEvent): TrustPayWalletState {
+  const absAmount = Math.abs(Math.round(event.deltaAmount));
+  if (absAmount <= 0) {
+    return state;
+  }
+  const id = bankSyncTransactionId(event.txId);
+  if (state.transactions.some((item) => item.id === id)) {
+    return state;
+  }
+  const isInflow = event.deltaAmount > 0;
+  const providerLabel = event.provider === "casso" ? "Casso" : "SePay";
+  const last4 = event.accountNumber.slice(-4);
+  const tx: WalletTransaction = {
+    id,
+    timestamp: event.timestamp,
+    channel: "TRANSFER",
+    recipient: `${isInflow ? "Nhận tiền" : "Chuyển ra"} • ${event.bankCode}${last4 ? ` ••••${last4}` : ""}`,
+    amount: absAmount,
+    category: "Khác",
+    riskLevel: "LOW",
+    riskScore: 0,
+    status: "COMPLETED",
+    note: `${providerLabel} Webhook: ${event.description || (isInflow ? "Tiền vào tài khoản" : "Tiền ra tài khoản")}`.slice(
+      0,
+      200,
+    ),
+  };
+  return {
+    ...state,
+    budgets: !isInflow
+      ? state.budgets.map((budget) =>
+          budget.name === "Khác" ? { ...budget, spent: budget.spent + absAmount } : budget,
+        )
+      : state.budgets,
+    transactions: upsertTransactionInList(state.transactions, tx),
   };
 }
 

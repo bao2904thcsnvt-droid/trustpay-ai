@@ -32,6 +32,8 @@ const BANK_ALIASES: readonly (readonly [PayeeInstitutionCode, RegExp])[] = [
   ["ACB", /\bacb\b/],
   ["ICB", /\b(?:vietin\s?bank|vietinbank|viettinbank|icb|ctg)\b/],
   ["TPB", /\b(?:tp\s?bank|tpbank|tpb|tien phong)\b/],
+  ["VBA", /\b(?:agri\s?bank|agribank|vba)\b/],
+  ["VPB", /\b(?:vp\s?bank|vpbank|vpb)\b/],
   ["MOMO", /\b(?:vi momo|momo)\b/],
   ["MB", /\b(?:mb\s?bank|mbbank|quan doi|mb)\b/],
 ];

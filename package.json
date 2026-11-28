@@ -10,8 +10,9 @@
     "typecheck": "tsc --noEmit",
     "test:fraud": "tsx tests/fraud-adversarial-suite.ts",
     "test:injection": "tsx tests/prompt-injection-jailbreak-suite.ts",
+    "test:e2e": "tsx tests/e2e-real-banking.test.ts",
     "test:bench": "tsx tests/concurrency-benchmark-suite.ts",
-    "test:all": "npm run test:fraud && npm run test:injection"
+    "test:all": "npm run test:fraud && npm run test:injection && npm run test:e2e"
   },
   "dependencies": {
     "@aws-sdk/client-bedrock-runtime": "^3.1173.0",

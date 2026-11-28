@@ -356,7 +356,7 @@ function nextTask(): Promise<void> {
 }
 
 /** BarcodeDetector trên ảnh gốc → jsQR ở nhiều tỉ lệ (ảnh chụp màn hình Zalo / Messenger). */
-async function decodeGalleryFile(file: File): Promise<GalleryOutcome> {
+export async function decodeGalleryFile(file: File): Promise<GalleryOutcome> {
   let image: LoadedImage;
   try {
     image = await loadImageFile(file);

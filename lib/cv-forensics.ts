@@ -171,41 +171,95 @@ function canvasToBlob(canvas: HTMLCanvasElement, type: string, quality: number):
   });
 }
 
-/** ELA cho ảnh người dùng chọn (chỉ gọi trong trình duyệt). */
-export async function analyzeElaFromFile(file: File, quality = ELA_JPEG_QUALITY): Promise<ElaImageReport> {
-  if (typeof document === "undefined" || typeof createImageBitmap !== "function") {
-    throw new Error("Trình duyệt không hỗ trợ Canvas / createImageBitmap");
+interface DecodedDrawable {
+  source: ImageBitmap | HTMLImageElement;
+  width: number;
+  height: number;
+  release: () => void;
+}
+
+/** Giải mã Blob/File thành nguồn vẽ Canvas: ưu tiên `createImageBitmap`, dự phòng `<img>` cho Safari cũ. */
+async function decodeBlobForCanvas(blob: Blob): Promise<DecodedDrawable> {
+  if (typeof createImageBitmap === "function") {
+    try {
+      const bitmap = await createImageBitmap(blob);
+      if (bitmap.width > 0 && bitmap.height > 0) {
+        return { source: bitmap, width: bitmap.width, height: bitmap.height, release: () => bitmap.close() };
+      }
+      bitmap.close();
+    } catch {
+      // Dự phòng <img> bên dưới cho Safari / định dạng ảnh chụp màn hình đặc biệt.
+    }
   }
-  const bitmap = await createImageBitmap(file);
-  const ratio = Math.min(1, MAX_ELA_EDGE / Math.max(bitmap.width, bitmap.height));
-  const width = Math.max(1, Math.round(bitmap.width * ratio));
-  const height = Math.max(1, Math.round(bitmap.height * ratio));
+  const url = URL.createObjectURL(blob);
+  const img = new Image();
+  try {
+    img.src = url;
+    await img.decode();
+    if (img.naturalWidth === 0 || img.naturalHeight === 0) {
+      throw new Error("Ảnh rỗng hoặc không giải mã được");
+    }
+  } catch (error) {
+    URL.revokeObjectURL(url);
+    throw error;
+  }
+  return {
+    source: img,
+    width: img.naturalWidth,
+    height: img.naturalHeight,
+    release: () => URL.revokeObjectURL(url),
+  };
+}
+
+/** ELA cho ảnh người dùng chọn (chỉ gọi trong trình duyệt, tự giải phóng bộ nhớ Canvas). */
+export async function analyzeElaFromFile(file: File, quality = ELA_JPEG_QUALITY): Promise<ElaImageReport> {
+  if (typeof document === "undefined") {
+    throw new Error("Trình duyệt không hỗ trợ Canvas");
+  }
+  const originalImg = await decodeBlobForCanvas(file);
+  const ratio = Math.min(1, MAX_ELA_EDGE / Math.max(originalImg.width, originalImg.height));
+  const width = Math.max(1, Math.round(originalImg.width * ratio));
+  const height = Math.max(1, Math.round(originalImg.height * ratio));
 
   const canvas = document.createElement("canvas");
   canvas.width = width;
   canvas.height = height;
   const ctx = canvas.getContext("2d", { willReadFrequently: true });
   if (!ctx) {
-    bitmap.close();
+    originalImg.release();
     throw new Error("Không tạo được Canvas 2D");
   }
-  ctx.drawImage(bitmap, 0, 0, width, height);
-  bitmap.close();
-  const original = ctx.getImageData(0, 0, width, height);
-  const sourceUrl = canvas.toDataURL("image/png");
 
-  const jpeg = await canvasToBlob(canvas, "image/jpeg", quality);
-  const recompressedBitmap = await createImageBitmap(jpeg);
-  ctx.clearRect(0, 0, width, height);
-  ctx.drawImage(recompressedBitmap, 0, 0, width, height);
-  recompressedBitmap.close();
-  const recompressed = ctx.getImageData(0, 0, width, height);
+  try {
+    // Tô nền trắng để ảnh chụp màn hình PNG có kênh alpha tái nén JPEG chính xác, không bị đen viền.
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, width, height);
+    ctx.drawImage(originalImg.source, 0, 0, width, height);
+    originalImg.release();
 
-  const result = computeEla(original.data, recompressed.data, width, height);
-  const heat = new ImageData(renderElaHeatmap(result), width, height);
-  ctx.putImageData(heat, 0, 0);
-  const heatmapUrl = canvas.toDataURL("image/png");
-  return { result, sourceUrl, heatmapUrl };
+    const original = ctx.getImageData(0, 0, width, height);
+    const sourceUrl = canvas.toDataURL("image/png");
+
+    const jpeg = await canvasToBlob(canvas, "image/jpeg", quality);
+    const recompressedImg = await decodeBlobForCanvas(jpeg);
+    try {
+      ctx.clearRect(0, 0, width, height);
+      ctx.drawImage(recompressedImg.source, 0, 0, width, height);
+    } finally {
+      recompressedImg.release();
+    }
+    const recompressed = ctx.getImageData(0, 0, width, height);
+
+    const result = computeEla(original.data, recompressed.data, width, height);
+    const heat = new ImageData(renderElaHeatmap(result), width, height);
+    ctx.putImageData(heat, 0, 0);
+    const heatmapUrl = canvas.toDataURL("image/png");
+    return { result, sourceUrl, heatmapUrl };
+  } finally {
+    // Giải phóng bộ nhớ đệm Canvas trên iPhone/Safari ngay sau khi phân tích xong.
+    canvas.width = 0;
+    canvas.height = 0;
+  }
 }
 
 // -------------------------------------------------- QR Overlay Integrity

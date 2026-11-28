@@ -41,9 +41,12 @@ import {
   type StoredLinkedAccount,
 } from "@/lib/hub/hub-store";
 import type { BankSyncEvent, BankSyncGetResponse } from "@/lib/banking/bank-sync";
+import { amountBand, appendAudit } from "@/lib/audit-chain";
 import { useHasMounted } from "@/lib/hooks/use-has-mounted";
 import { createClientId } from "@/lib/wallet/ledger";
 import { parseMoneyInput } from "@/lib/wallet/format";
+import { bankSyncTransactionId, recordBankSyncTransaction } from "@/lib/wallet/wallet-reducers";
+import { walletStore } from "@/lib/wallet/wallet-store";
 import {
   BIOMETRIC_DAILY_CUMULATIVE_THRESHOLD_VND,
   BIOMETRIC_SINGLE_TXN_THRESHOLD_VND,
@@ -159,6 +162,28 @@ export default function RealBankCard({
         if (data.ok && data.synced) {
           if (typeof data.newBalance === "number") {
             updateLinkedAccountBalance(activeAccountId, data.newBalance);
+          }
+          // Ghi nhận các biến động thật từ SePay / Casso vào lịch sử giao dịch thật + chuỗi kiểm toán SHA-256 (chống trùng theo txId).
+          const incomingEvents = data.events.length > 0 ? data.events : data.latestEvent ? [data.latestEvent] : [];
+          const existingIds = new Set(walletStore.getSnapshot().transactions.map((item) => item.id));
+          for (const ev of incomingEvents) {
+            if (!ev || ev.deltaAmount === 0 || ev.txId.startsWith("TP-PING-") || ev.txId.startsWith("SEPAY-API-")) {
+              continue;
+            }
+            const txKey = bankSyncTransactionId(ev.txId);
+            if (existingIds.has(txKey)) continue;
+            existingIds.add(txKey);
+            walletStore.setState((prev) => recordBankSyncTransaction(prev, ev));
+            void appendAudit(
+              "REAL_TRANSFER",
+              {
+                source: ev.provider.toUpperCase(),
+                bank: ev.bankCode,
+                direction: ev.deltaAmount >= 0 ? "IN" : "OUT",
+                band: amountBand(Math.abs(ev.deltaAmount)),
+              },
+              ev.timestamp,
+            );
           }
           setSyncMetaByAccount((prev) => ({
             ...prev,
@@ -478,6 +503,12 @@ export default function RealBankCard({
                       ) : (
                         <p className="mt-0.5 text-xs font-semibold text-emerald-200">
                           Số dư quản lý trực tiếp trên App Ngân hàng
+                        </p>
+                      )}
+                      {activeReal.institutionCode === "ICB" && activeReal.referenceBalance !== null && (
+                        <p className="mt-0.5 text-[10px] leading-snug text-pink-100/80">
+                          Lưu ý VietinBank cá nhân: SePay chỉ tự cập nhật giao dịch tiền vào có tiền tố{" "}
+                          <code className="font-mono font-bold text-amber-200">SEVQR</code>.
                         </p>
                       )}
                     </div>

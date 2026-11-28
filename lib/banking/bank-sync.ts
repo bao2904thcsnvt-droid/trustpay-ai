@@ -34,6 +34,10 @@ export interface BankSyncGetResponse {
   latestEvent: BankSyncEvent | null;
   events: BankSyncEvent[];
   updatedAt: string | null;
+  /** Máy chủ đã bật `WEBHOOK_SECRET_KEY` hay chưa. */
+  webhookSecured?: boolean;
+  /** Chế độ lưu trữ phía máy chủ: `redis` (Upstash/Vercel KV bền vững) hoặc `memory` (RAM serverless). */
+  storageMode?: "redis" | "memory";
 }
 
 const MAX_EVENTS_PER_ACCOUNT = 30;
@@ -150,6 +154,77 @@ export function normalizeBankWebhookPayload(payload: unknown, nowIso: string = n
   ];
 }
 
+/**
+ * Chuẩn hóa danh sách giao dịch kéo trực tiếp từ SePay User API (`transactions/list`),
+ * hỗ trợ đầy đủ 2 chiều tiền vào (`amount_in`) và tiền ra (`amount_out`).
+ */
+export function normalizeSepayApiTransactions(
+  rows: unknown,
+  fallbackAccountNumber: string,
+  fallbackBankCode: string,
+  nowIso: string = new Date().toISOString(),
+): BankSyncEvent[] {
+  if (!Array.isArray(rows)) return [];
+  const normalizedFallbackAccount = normalizeSyncAccountNumber(fallbackAccountNumber);
+  const events: BankSyncEvent[] = [];
+
+  for (let i = 0; i < rows.length; i += 1) {
+    const item = asRecord(rows[i]);
+    if (!item) continue;
+    const accountNumber =
+      normalizeSyncAccountNumber(item.account_number ?? item.accountNumber) || normalizedFallbackAccount;
+    if (!accountNumber) continue;
+    if (normalizedFallbackAccount && accountNumber !== normalizedFallbackAccount) continue;
+
+    const amountIn = parseFiniteNumber(item.amount_in ?? item.amountIn) ?? 0;
+    const amountOut = parseFiniteNumber(item.amount_out ?? item.amountOut) ?? 0;
+    const deltaAmount = amountIn > 0 ? amountIn : amountOut > 0 ? -Math.abs(amountOut) : 0;
+    if (deltaAmount === 0) continue;
+
+    const accumulated = parseFiniteNumber(item.accumulated ?? item.balance);
+    const bankHint = item.bank_brand_name ?? item.bank_code ?? item.gateway ?? fallbackBankCode;
+    const bankCode = resolveBankCode(bankHint);
+    const description =
+      typeof item.transaction_content === "string"
+        ? item.transaction_content.trim().slice(0, 300)
+        : typeof item.content === "string"
+          ? item.content.trim().slice(0, 300)
+          : "";
+    const rawRef = item.reference_number ?? item.reference_code ?? item.id;
+    const txId = String(rawRef ? `SEPAY-${rawRef}` : `SEPAY-TX-${i}`).slice(0, 80);
+    const timestamp = parseIsoTimestamp(item.transaction_date ?? item.transactionDate, nowIso);
+
+    events.push({
+      provider: "sepay",
+      bankCode,
+      accountNumber,
+      deltaAmount,
+      newBalance: accumulated !== null && accumulated >= 0 ? accumulated : null,
+      description,
+      timestamp,
+      txId,
+    });
+  }
+
+  return events.slice(0, MAX_EVENTS_PER_ACCOUNT);
+}
+
+/** Gộp và khử trùng các biến động số dư theo `txId`, ưu tiên mới nhất lên đầu. */
+export function mergeBankSyncEvents(
+  primary: readonly BankSyncEvent[],
+  secondary: readonly BankSyncEvent[],
+): BankSyncEvent[] {
+  const seen = new Set<string>();
+  const merged: BankSyncEvent[] = [];
+  for (const event of [...primary, ...secondary]) {
+    if (!event.txId || seen.has(event.txId)) continue;
+    seen.add(event.txId);
+    merged.push(event);
+    if (merged.length >= MAX_EVENTS_PER_ACCOUNT) break;
+  }
+  return merged;
+}
+
 // Bộ nhớ đệm tiến trình dùng `globalThis` để không mất dữ liệu giữa các lần hot-reload ở dev.
 interface BankSyncMemoryStore {
   byAccount: Map<string, BankSyncAccountRecord>;
@@ -213,4 +288,91 @@ export function readBankSyncRecord(accountNumber: string): BankSyncAccountRecord
   const key = normalizeSyncAccountNumber(accountNumber);
   if (!key) return null;
   return getStore().byAccount.get(key) ?? null;
+}
+
+// ------------------------------------------------------------------ Upstash Redis / Vercel KV (tùy chọn)
+
+const REDIS_KEY_PREFIX = "trustpay:bank-sync:v1:";
+const REDIS_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 ngày
+const REDIS_TIMEOUT_MS = 3_500;
+
+function getRedisRestConfig(): { url: string; token: string } | null {
+  const url = (process.env.UPSTASH_REDIS_REST_URL ?? process.env.KV_REST_API_URL ?? "").trim().replace(/\/+$/, "");
+  const token = (process.env.UPSTASH_REDIS_REST_TOKEN ?? process.env.KV_REST_API_TOKEN ?? "").trim();
+  if (!url || !token) return null;
+  return { url, token };
+}
+
+/** Kiểm tra máy chủ đã gắn Upstash Redis / Vercel KV để lưu Webhook bền vững qua cold-start hay chưa. */
+export function isPersistentSyncStoreConfigured(): boolean {
+  return getRedisRestConfig() !== null;
+}
+
+/** Ghi bản ghi đồng bộ ngân hàng lên Upstash Redis / Vercel KV (an toàn, không lỗi nếu chưa cấu hình). */
+export async function persistBankSyncRecordAsync(record: BankSyncAccountRecord): Promise<void> {
+  const cfg = getRedisRestConfig();
+  if (!cfg) return;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REDIS_TIMEOUT_MS);
+  try {
+    await fetch(cfg.url, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${cfg.token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify([
+        "SET",
+        `${REDIS_KEY_PREFIX}${record.accountNumber}`,
+        JSON.stringify(record),
+        "EX",
+        String(REDIS_TTL_SECONDS),
+      ]),
+      cache: "no-store",
+      signal: controller.signal,
+    });
+  } catch {
+    // Bỏ qua lỗi mạng tạm thời — bản RAM cục bộ vẫn đang hoạt động.
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Đọc bản ghi từ Upstash Redis / Vercel KV (nếu cấu hình), đồng bộ về RAM và dự phòng RAM khi ngoại tuyến. */
+export async function readBankSyncRecordAsync(accountNumber: string): Promise<BankSyncAccountRecord | null> {
+  const key = normalizeSyncAccountNumber(accountNumber);
+  if (!key) return null;
+  const cfg = getRedisRestConfig();
+  if (!cfg) {
+    return readBankSyncRecord(key);
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REDIS_TIMEOUT_MS);
+  try {
+    const res = await fetch(cfg.url, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${cfg.token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(["GET", `${REDIS_KEY_PREFIX}${key}`]),
+      cache: "no-store",
+      signal: controller.signal,
+    });
+    if (res.ok) {
+      const json = (await res.json()) as { result?: string | null };
+      if (typeof json.result === "string" && json.result) {
+        const parsed = JSON.parse(json.result) as BankSyncAccountRecord;
+        if (parsed && typeof parsed.accountNumber === "string" && Array.isArray(parsed.events)) {
+          getStore().byAccount.set(key, parsed);
+          return parsed;
+        }
+      }
+    }
+  } catch {
+    // Rơi về bộ nhớ cục bộ.
+  } finally {
+    clearTimeout(timer);
+  }
+  return readBankSyncRecord(key);
 }

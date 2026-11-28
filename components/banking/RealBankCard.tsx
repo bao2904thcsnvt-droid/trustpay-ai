@@ -147,6 +147,30 @@ export default function RealBankCard({
   const activeAccountId = activeReal?.id ?? null;
   const activeAccountNumber = activeReal?.accountNumber ?? null;
 
+  const recordSyncedEvents = useCallback((incomingEvents: readonly BankSyncEvent[]) => {
+    if (incomingEvents.length === 0) return;
+    const existingIds = new Set(walletStore.getSnapshot().transactions.map((item) => item.id));
+    for (const ev of incomingEvents) {
+      if (!ev || ev.deltaAmount === 0 || ev.txId.startsWith("TP-PING-") || ev.txId.startsWith("SEPAY-API-")) {
+        continue;
+      }
+      const txKey = bankSyncTransactionId(ev.txId);
+      if (existingIds.has(txKey)) continue;
+      existingIds.add(txKey);
+      walletStore.setState((prev) => recordBankSyncTransaction(prev, ev));
+      void appendAudit(
+        "REAL_TRANSFER",
+        {
+          source: ev.provider.toUpperCase(),
+          bank: ev.bankCode,
+          direction: ev.deltaAmount >= 0 ? "IN" : "OUT",
+          band: amountBand(Math.abs(ev.deltaAmount)),
+        },
+        ev.timestamp,
+      );
+    }
+  }, []);
+
   const pollRealBalance = useCallback(
     async (manual = false) => {
       if (!activeAccountId || !activeAccountNumber) return;
@@ -163,28 +187,8 @@ export default function RealBankCard({
           if (typeof data.newBalance === "number") {
             updateLinkedAccountBalance(activeAccountId, data.newBalance);
           }
-          // Ghi nhận các biến động thật từ SePay / Casso vào lịch sử giao dịch thật + chuỗi kiểm toán SHA-256 (chống trùng theo txId).
           const incomingEvents = data.events.length > 0 ? data.events : data.latestEvent ? [data.latestEvent] : [];
-          const existingIds = new Set(walletStore.getSnapshot().transactions.map((item) => item.id));
-          for (const ev of incomingEvents) {
-            if (!ev || ev.deltaAmount === 0 || ev.txId.startsWith("TP-PING-") || ev.txId.startsWith("SEPAY-API-")) {
-              continue;
-            }
-            const txKey = bankSyncTransactionId(ev.txId);
-            if (existingIds.has(txKey)) continue;
-            existingIds.add(txKey);
-            walletStore.setState((prev) => recordBankSyncTransaction(prev, ev));
-            void appendAudit(
-              "REAL_TRANSFER",
-              {
-                source: ev.provider.toUpperCase(),
-                bank: ev.bankCode,
-                direction: ev.deltaAmount >= 0 ? "IN" : "OUT",
-                band: amountBand(Math.abs(ev.deltaAmount)),
-              },
-              ev.timestamp,
-            );
-          }
+          recordSyncedEvents(incomingEvents);
           setSyncMetaByAccount((prev) => ({
             ...prev,
             [activeAccountNumber]: {
@@ -199,7 +203,7 @@ export default function RealBankCard({
         if (manual) setSyncingNow(false);
       }
     },
-    [activeAccountId, activeAccountNumber],
+    [activeAccountId, activeAccountNumber, recordSyncedEvents],
   );
 
   // Tự động gọi GET /api/bank/sync định kỳ mỗi 10 giây khi tab đang mở (chỉ chạy sau khi hydrate).
@@ -889,8 +893,13 @@ export default function RealBankCard({
         <BankSyncModal
           account={activeReal}
           onClose={() => setSyncModalOpen(false)}
-          onSynced={(newBalance, event) => {
+          onSynced={(newBalance, event, events) => {
             updateLinkedAccountBalance(activeReal.id, typeof newBalance === "number" ? newBalance : null);
+            if (events && events.length > 0) {
+              recordSyncedEvents(events);
+            } else if (event) {
+              recordSyncedEvents([event]);
+            }
             if (event) {
               setSyncMetaByAccount((prev) => ({
                 ...prev,

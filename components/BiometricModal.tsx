@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Camera,
+  Fingerprint,
   ScanFace,
   ShieldAlert,
   ShieldCheck,
@@ -18,6 +19,13 @@ import { useI18n } from "@/components/i18n/I18nProvider";
 import AwsPipelineBar from "@/components/shared/AwsPipelineBar";
 import { requestFaceVerification } from "@/lib/aws/pipeline-trace";
 import { createDemoFaceBase64 } from "@/lib/biometric/demo-face";
+import {
+  appLockSession,
+  isPlatformAuthenticatorAvailable,
+  registerDevicePasskey,
+  verifyDevicePasskey,
+} from "@/lib/security/app-lock";
+import { hubStore, setPasskeyId } from "@/lib/hub/hub-store";
 
 export interface BiometricModalProps {
   isOpen: boolean;
@@ -52,6 +60,19 @@ export default function BiometricModal({
   const [verifyResult, setVerifyResult] = useState<VerifyFaceResponse | null>(null);
   const [verifyTrace, setVerifyTrace] = useState<AwsPipelineTrace | null>(null);
   const [verifyError, setVerifyError] = useState<string | null>(null);
+  const [passkeySupported, setPasskeySupported] = useState(false);
+  const [passkeyBusy, setPasskeyBusy] = useState(false);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let active = true;
+    void isPlatformAuthenticatorAvailable().then((ok) => {
+      if (active) setPasskeySupported(ok);
+    });
+    return () => {
+      active = false;
+    };
+  }, [isOpen]);
 
   const releaseStream = useCallback(() => {
     if (streamRef.current) {
@@ -166,6 +187,41 @@ export default function BiometricModal({
     const demoBase64 = createDemoFaceBase64();
     setCapturedPreview(demoBase64);
     await runFaceVerification(demoBase64);
+  };
+
+  /** Xác thực sinh trắc học thật bằng phần cứng thiết bị (WebAuthn / FaceID / TouchID / Windows Hello). */
+  const handleDeviceWebAuthn = async () => {
+    if (passkeyBusy || isVerifying) return;
+    stopCamera();
+    setCameraError(null);
+    setVerifyError(null);
+    setPasskeyBusy(true);
+    try {
+      const existingId = hubStore.getSnapshot().appLock.passkeyId;
+      let result = existingId ? await verifyDevicePasskey(existingId) : null;
+      if (!result || (!result.ok && result.reason === "ERROR")) {
+        result = await registerDevicePasskey("TrustPay AI User");
+        if (result.ok) {
+          setPasskeyId(result.credentialId);
+        }
+      }
+      if (result.ok) {
+        appLockSession.markUnlocked(Date.now());
+        setVerifyResult({
+          matched: true,
+          similarity: 100,
+          message: "Xác thực sinh trắc học thiết bị (WebAuthn / FIDO2) thành công theo Thông tư 50/2024/TT-NHNN.",
+        });
+      } else if (result.reason === "CANCELLED") {
+        setVerifyError("Bạn đã hủy xác thực sinh trắc học thiết bị. Thử lại hoặc dùng camera bên dưới.");
+      } else if (result.reason === "INSECURE") {
+        setVerifyError("WebAuthn yêu cầu kết nối HTTPS an toàn để kích hoạt FaceID / Vân tay.");
+      } else {
+        setVerifyError("Thiết bị này chưa bật FaceID / Vân tay WebAuthn. Vui lòng dùng camera bên dưới.");
+      }
+    } finally {
+      setPasskeyBusy(false);
+    }
   };
 
   if (!isOpen) return null;
@@ -314,38 +370,56 @@ export default function BiometricModal({
           )}
 
           {!verifyResult ? (
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-              {isCameraActive ? (
+            <div className="space-y-2.5">
+              {passkeySupported && (
                 <button
                   type="button"
-                  disabled={isVerifying}
-                  onClick={() => void handleCaptureFromWebcam()}
-                  className="inline-flex cursor-pointer items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-[#a50064] to-[#d82d8b] px-4 py-3 text-sm font-bold text-white shadow-md shadow-[#a50064]/25 transition-all hover:brightness-110 disabled:opacity-50"
+                  disabled={isVerifying || passkeyBusy}
+                  onClick={() => void handleDeviceWebAuthn()}
+                  className="inline-flex min-h-12 w-full cursor-pointer items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-emerald-600 to-teal-600 px-4 py-3 text-sm font-extrabold text-white shadow-md shadow-emerald-600/25 transition-all hover:brightness-110 disabled:cursor-wait disabled:opacity-60"
                 >
-                  <Camera className="h-4 w-4" />
-                  <span>{t.biometric.capture}</span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  disabled={isVerifying}
-                  onClick={() => void handleStartCamera()}
-                  className="inline-flex cursor-pointer items-center justify-center gap-2 rounded-2xl border border-pink-200 bg-pink-50 px-4 py-3 text-sm font-bold text-[#a50064] transition-all hover:border-[#d82d8b] hover:bg-pink-100 disabled:opacity-50"
-                >
-                  <Camera className="h-4 w-4" />
-                  <span>{t.biometric.startWebcam}</span>
+                  {passkeyBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Fingerprint className="h-4 w-4" />}
+                  <span>
+                    {passkeyBusy
+                      ? "Đang chờ xác thực FaceID / Vân tay…"
+                      : "Xác thực FaceID / Vân tay thiết bị (WebAuthn)"}
+                  </span>
                 </button>
               )}
 
-              <button
-                type="button"
-                disabled={isVerifying}
-                onClick={() => void handleUseDemoFace()}
-                className="inline-flex cursor-pointer items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-[#a50064] to-[#d82d8b] px-4 py-3 text-sm font-bold text-white shadow-md shadow-[#a50064]/25 transition-all hover:brightness-110 disabled:opacity-50"
-              >
-                <Sparkles className="h-4 w-4" />
-                <span>{t.biometric.demoFace}</span>
-              </button>
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                {isCameraActive ? (
+                  <button
+                    type="button"
+                    disabled={isVerifying || passkeyBusy}
+                    onClick={() => void handleCaptureFromWebcam()}
+                    className="inline-flex cursor-pointer items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-[#a50064] to-[#d82d8b] px-4 py-3 text-sm font-bold text-white shadow-md shadow-[#a50064]/25 transition-all hover:brightness-110 disabled:opacity-50"
+                  >
+                    <Camera className="h-4 w-4" />
+                    <span>{t.biometric.capture}</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={isVerifying || passkeyBusy}
+                    onClick={() => void handleStartCamera()}
+                    className="inline-flex cursor-pointer items-center justify-center gap-2 rounded-2xl border border-pink-200 bg-pink-50 px-4 py-3 text-sm font-bold text-[#a50064] transition-all hover:border-[#d82d8b] hover:bg-pink-100 disabled:opacity-50"
+                  >
+                    <Camera className="h-4 w-4" />
+                    <span>{t.biometric.startWebcam}</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  disabled={isVerifying || passkeyBusy}
+                  onClick={() => void handleUseDemoFace()}
+                  className="inline-flex cursor-pointer items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-[#a50064] to-[#d82d8b] px-4 py-3 text-sm font-bold text-white shadow-md shadow-[#a50064]/25 transition-all hover:brightness-110 disabled:opacity-50"
+                >
+                  <Sparkles className="h-4 w-4" />
+                  <span>{t.biometric.demoFace}</span>
+                </button>
+              </div>
             </div>
           ) : (
             <div className="flex flex-wrap items-center justify-between gap-2.5 pt-1">

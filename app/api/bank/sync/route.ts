@@ -1,9 +1,13 @@
 import { timingSafeEqual } from "node:crypto";
 import { NextResponse } from "next/server";
 import {
+  isPersistentSyncStoreConfigured,
+  mergeBankSyncEvents,
   normalizeBankWebhookPayload,
+  normalizeSepayApiTransactions,
   normalizeSyncAccountNumber,
-  readBankSyncRecord,
+  persistBankSyncRecordAsync,
+  readBankSyncRecordAsync,
   recordBankSyncEvents,
   type BankSyncEvent,
   type BankSyncGetResponse,
@@ -112,6 +116,53 @@ async function pullBalanceFromSepayApi(
   }
 
   return { ok: false, error: lastError };
+}
+
+/**
+ * Kéo 15 giao dịch thật gần nhất từ SePay User API (`transactions/list`) để đồng bộ cả lịch sử
+ * giao dịch thật trên mọi thiết bị kể cả sau khi Vercel cold-start.
+ */
+async function pullTransactionsFromSepayApi(
+  accountNumber: string,
+  bankCode: string,
+  apiToken: string,
+): Promise<BankSyncEvent[]> {
+  const query = `account_number=${encodeURIComponent(accountNumber)}&limit=15`;
+  const endpoints = [
+    `https://my.sepay.vn/userapi/transactions/list?${query}`,
+    `https://userapi.sepay.vn/v2/transactions?${query}`,
+  ];
+  for (const endpoint of endpoints) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), SEPAY_FETCH_TIMEOUT_MS);
+    try {
+      const res = await fetch(endpoint, {
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${apiToken}`,
+          Accept: "application/json",
+        },
+        cache: "no-store",
+        signal: controller.signal,
+      });
+      if (!res.ok) continue;
+      const json = (await res.json()) as Record<string, unknown>;
+      const rows = Array.isArray(json.transactions)
+        ? json.transactions
+        : Array.isArray(json.data)
+          ? json.data
+          : [];
+      const events = normalizeSepayApiTransactions(rows, accountNumber, bankCode);
+      if (events.length > 0) return events;
+      // Nếu API trả 200 nhưng tài khoản chưa có giao dịch nào thì dừng, không cần thử endpoint cũ.
+      return [];
+    } catch {
+      // Thử endpoint kế tiếp hoặc bỏ qua gracefully.
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return [];
 }
 
 function constantTimeMatch(actual: string, expected: string): boolean {
@@ -223,6 +274,7 @@ export async function POST(request: Request) {
   }
 
   const updatedRecords = recordBankSyncEvents(events, nowIso);
+  await Promise.all(updatedRecords.map((rec) => persistBankSyncRecordAsync(rec)));
   const primary = updatedRecords[0] ?? null;
 
   return NextResponse.json(
@@ -235,18 +287,21 @@ export async function POST(request: Request) {
       newBalance: primary?.newBalance ?? null,
       latestEvent: primary?.latestEvent ?? null,
       updatedAt: nowIso,
+      storageMode: isPersistentSyncStoreConfigured() ? "redis" : "memory",
     },
     { status: 200, headers: NO_STORE_HEADERS },
   );
 }
 
 /**
- * GET /api/bank/sync?accountNumber=... — Client poll định kỳ để lấy số dư thật mới nhất.
- * Nếu có `x-sepay-api-token` (hoặc `SEPAY_API_TOKEN` trên máy chủ), kéo thẳng số dư thật từ SePay API.
+ * GET /api/bank/sync?accountNumber=... — Client poll định kỳ để lấy số dư thật & lịch sử giao dịch mới nhất.
+ * Nếu có `x-sepay-api-token` (hoặc `SEPAY_API_TOKEN` trên máy chủ), kéo thẳng số dư + 15 giao dịch gần nhất từ SePay API.
  */
 export async function GET(request: Request) {
   const url = new URL(request.url);
   const accountNumber = normalizeSyncAccountNumber(url.searchParams.get("accountNumber"));
+  const webhookSecured = Boolean(process.env.WEBHOOK_SECRET_KEY?.trim());
+  const storageMode: "redis" | "memory" = isPersistentSyncStoreConfigured() ? "redis" : "memory";
 
   if (!accountNumber) {
     const empty: BankSyncGetResponse = {
@@ -258,6 +313,8 @@ export async function GET(request: Request) {
       latestEvent: null,
       events: [],
       updatedAt: null,
+      webhookSecured,
+      storageMode,
     };
     return NextResponse.json(empty, { status: 200, headers: NO_STORE_HEADERS });
   }
@@ -267,11 +324,19 @@ export async function GET(request: Request) {
   const forcePull = url.searchParams.get("pull") === "sepay";
 
   if (sepayToken) {
-    const pulled = await pullBalanceFromSepayApi(accountNumber, sepayToken);
+    const [pulled, existing] = await Promise.all([
+      pullBalanceFromSepayApi(accountNumber, sepayToken),
+      readBankSyncRecordAsync(accountNumber),
+    ]);
     if (pulled.ok) {
       const nowIso = new Date().toISOString();
-      const existing = readBankSyncRecord(accountNumber);
-      const liveEvent: BankSyncEvent = existing?.latestEvent ?? {
+      const apiTransactions = await pullTransactionsFromSepayApi(
+        pulled.accountNumber,
+        pulled.bankCode,
+        sepayToken,
+      );
+      const mergedEvents = mergeBankSyncEvents(apiTransactions, existing?.events ?? []);
+      const liveEvent: BankSyncEvent = mergedEvents[0] ?? {
         provider: "sepay",
         bankCode: pulled.bankCode,
         accountNumber: pulled.accountNumber,
@@ -281,6 +346,10 @@ export async function GET(request: Request) {
         timestamp: nowIso,
         txId: `SEPAY-API-${Date.now()}`,
       };
+      if (apiTransactions.length > 0) {
+        const persisted = recordBankSyncEvents(apiTransactions, nowIso);
+        await Promise.all(persisted.map((rec) => persistBankSyncRecordAsync(rec)));
+      }
       const response: BankSyncGetResponse = {
         ok: true,
         accountNumber: pulled.accountNumber,
@@ -288,8 +357,10 @@ export async function GET(request: Request) {
         bankCode: pulled.bankCode,
         newBalance: pulled.newBalance,
         latestEvent: liveEvent,
-        events: existing?.events ?? [],
+        events: mergedEvents,
         updatedAt: nowIso,
+        webhookSecured,
+        storageMode,
       };
       return NextResponse.json(response, { status: 200, headers: NO_STORE_HEADERS });
     }
@@ -301,7 +372,7 @@ export async function GET(request: Request) {
     }
   }
 
-  const record = readBankSyncRecord(accountNumber);
+  const record = await readBankSyncRecordAsync(accountNumber);
   const response: BankSyncGetResponse = record
     ? {
         ok: true,
@@ -312,6 +383,8 @@ export async function GET(request: Request) {
         latestEvent: record.latestEvent,
         events: record.events,
         updatedAt: record.updatedAt,
+        webhookSecured,
+        storageMode,
       }
     : {
         ok: true,
@@ -322,6 +395,8 @@ export async function GET(request: Request) {
         latestEvent: null,
         events: [],
         updatedAt: null,
+        webhookSecured,
+        storageMode,
       };
 
   return NextResponse.json(response, { status: 200, headers: NO_STORE_HEADERS });

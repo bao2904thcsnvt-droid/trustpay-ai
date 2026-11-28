@@ -52,8 +52,8 @@ export function saveSepayToken(token: string): void {
 export interface BankSyncModalProps {
   account: StoredLinkedAccount;
   onClose: () => void;
-  /** Gọi ngay sau khi kéo số dư thật từ SePay API hoặc reset số dư thử nghiệm. */
-  onSynced: (newBalance: number | null, event: BankSyncEvent | null) => void;
+  /** Gọi ngay sau khi kéo số dư thật + danh sách giao dịch từ SePay API hoặc reset số dư thử nghiệm. */
+  onSynced: (newBalance: number | null, event: BankSyncEvent | null, events?: BankSyncEvent[]) => void;
 }
 
 const PROVIDER_META: Record<
@@ -182,11 +182,12 @@ export default function BankSyncModal({ account, onClose, onSynced }: BankSyncMo
           message: data.message ?? "Không kéo được số dư từ SePay API. Kiểm tra lại API Token và STK đã liên kết.",
         });
       } else {
+        const txCount = Array.isArray(data.events) ? data.events.length : 0;
         setPullResult({
           ok: true,
-          message: `Đã đồng bộ số dư thật từ SePay: ${money(data.newBalance)}! Từ giờ thẻ sẽ tự cập nhật mỗi 10 giây.`,
+          message: `Đã đồng bộ số dư thật từ SePay: ${money(data.newBalance)}${txCount > 0 ? ` (${txCount} giao dịch gần nhất)` : ""}! Từ giờ thẻ sẽ tự cập nhật mỗi 10 giây.`,
         });
-        onSynced(data.newBalance, data.latestEvent ?? null);
+        onSynced(data.newBalance, data.latestEvent ?? null, data.events ?? []);
       }
     } catch {
       setPullResult({
@@ -335,6 +336,12 @@ export default function BankSyncModal({ account, onClose, onSynced }: BankSyncMo
                 my.sepay.vn/qrcode ↗
               </a>
               .
+              {account.institutionCode === "ICB" && (
+                <>
+                  {" "}
+                  (Mẹo: tài khoản cá nhân VietinBank chỉ báo tiền vào SEVQR; muốn đồng bộ <strong>cả tiền vào lẫn tiền ra 2 chiều</strong>, hãy liên kết thêm <strong>MBBank / TPBank / ACB</strong> trên SePay.)
+                </>
+              )}
             </p>
           </div>
 

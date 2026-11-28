@@ -46,7 +46,11 @@ import {
 } from "../lib/compliance/biometric-policy";
 import { amountBand, buildNextEntrySync, verifyChain, verifyChainSync, type AuditEntry } from "../lib/audit-chain";
 import { DEFAULT_BLACKLIST } from "../lib/mock-scenarios";
-import type { BankSyncGetResponse } from "../lib/banking/bank-sync";
+import {
+  mergeBankSyncEvents,
+  normalizeSepayApiTransactions,
+  type BankSyncGetResponse,
+} from "../lib/banking/bank-sync";
 import type { TransactionAnalysisResponse } from "../types/trustpay";
 
 interface CaseContext {
@@ -528,6 +532,99 @@ async function main() {
     c.ok(!tamperedCheck.ok, "Phát hiện giả mạo khi sửa 1 giá trị trong chuỗi");
     c.eq(tamperedCheck.reason, "HASH_MISMATCH", "Trả đúng mã lỗi HASH_MISMATCH");
     c.eq(tamperedCheck.brokenAt, 2, "Chỉ đúng vị trí bản ghi bị sửa (index=2)");
+  });
+
+  // E2E-09: Kéo lịch sử giao dịch 2 chiều SePay API & bảo mật WEBHOOK_SECRET_KEY (401 / 200)
+  await runCase("E2E-09", "Chuẩn hóa giao dịch 2 chiều SePay API & ép xác thực WEBHOOK_SECRET_KEY (401/200)", async (c) => {
+    const apiEvents = normalizeSepayApiTransactions(
+      [
+        {
+          id: "9001",
+          bank_brand_name: "MBBank",
+          account_number: "0968123456789",
+          transaction_date: "2026-11-28 23:50:00",
+          amount_in: "50000",
+          amount_out: "0",
+          accumulated: "550000",
+          transaction_content: "SEVQR NAP TIEN DEMO",
+          reference_number: "FT9001",
+        },
+        {
+          id: "9002",
+          bank_brand_name: "MBBank",
+          account_number: "0968123456789",
+          transaction_date: "2026-11-28 23:55:00",
+          amount_in: "0",
+          amount_out: "15000",
+          accumulated: "535000",
+          transaction_content: "CHUYEN TIEN CA PHE",
+          reference_number: "FT9002",
+        },
+      ],
+      "0968123456789",
+      "MB",
+    );
+    c.eq(apiEvents.length, 2, "Đọc đủ 2 giao dịch từ SePay transactions/list");
+    c.eq(apiEvents[0]?.deltaAmount, 50_000, "Chuẩn hóa đúng chiều tiền vào (+50.000đ)");
+    c.eq(apiEvents[1]?.deltaAmount, -15_000, "Chuẩn hóa đúng chiều tiền ra (-15.000đ)");
+    c.eq(apiEvents[0]?.bankCode, "MB", "Ánh xạ đúng MBBank → MB");
+
+    const merged = mergeBankSyncEvents(apiEvents, [apiEvents[0]!]);
+    c.eq(merged.length, 2, "mergeBankSyncEvents khử trùng chính xác theo txId");
+
+    // Kiểm tra bảo mật WEBHOOK_SECRET_KEY
+    const prevSecret = process.env.WEBHOOK_SECRET_KEY;
+    process.env.WEBHOOK_SECRET_KEY = "tp-prod-secret-2026";
+    try {
+      const sampleBody = JSON.stringify({
+        dryRun: true,
+        gateway: "VietinBank",
+        accountNumber: "103884328541",
+        transferType: "in",
+        transferAmount: 2_000,
+        accumulated: 52_000,
+        referenceCode: "TP-SEC-TEST",
+      });
+
+      const unauth = await bankSyncPost(
+        new Request("http://localhost:3000/api/bank/sync", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: sampleBody,
+        }),
+      );
+      c.eq(unauth.status, 401, "Chặn HTTP 401 khi thiếu Authorization / secure-token");
+
+      const wrong = await bankSyncPost(
+        new Request("http://localhost:3000/api/bank/sync", {
+          method: "POST",
+          headers: { "content-type": "application/json", Authorization: "Apikey sai-mat-khau" },
+          body: sampleBody,
+        }),
+      );
+      c.eq(wrong.status, 401, "Chặn HTTP 401 khi sai WEBHOOK_SECRET_KEY");
+
+      const okSepay = await bankSyncPost(
+        new Request("http://localhost:3000/api/bank/sync", {
+          method: "POST",
+          headers: { "content-type": "application/json", Authorization: "Apikey tp-prod-secret-2026" },
+          body: sampleBody,
+        }),
+      );
+      c.eq(okSepay.status, 200, "Cho phép HTTP 200 khi SePay gửi đúng Authorization: Apikey");
+
+      const okCasso = await bankSyncPost(
+        new Request("http://localhost:3000/api/bank/sync", {
+          method: "POST",
+          headers: { "content-type": "application/json", "secure-token": "tp-prod-secret-2026" },
+          body: sampleBody,
+        }),
+      );
+      c.eq(okCasso.status, 200, "Cho phép HTTP 200 khi Casso gửi đúng secure-token");
+    } finally {
+      if (prevSecret === undefined) delete process.env.WEBHOOK_SECRET_KEY;
+      else process.env.WEBHOOK_SECRET_KEY = prevSecret;
+    }
   });
 
   console.log("\n────────────────────────────────────────────────────────────────────────");

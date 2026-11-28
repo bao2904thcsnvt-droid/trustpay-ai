@@ -20,6 +20,7 @@ import {
   Download,
   HeartHandshake,
   ShieldBan,
+  ExternalLink,
 } from "lucide-react";
 import type {
   AwsPipelineTrace,
@@ -71,6 +72,10 @@ export interface AiShieldResultPanelProps {
   nonCustodial?: boolean;
   /** Chế độ Tiền thật: cuộn thẳng tới khung VietQR + Mở App Ngân hàng (thay vì xác nhận ví ảo). */
   onOpenRealHandoff?: () => void;
+  /** DeepLink tự điền sẵn lệnh chuyển (`dl.vietqr.io/pay?app=...&ba=...&am=...`) để mở thẳng App Ngân hàng 1 chạm. */
+  realBankDeeplink?: string | null;
+  /** Tên ngắn App Ngân hàng của người trả (vd "VietinBank", "Vietcombank"). */
+  payerBankName?: string;
 }
 
 function getRiskTheme(level: RiskLevel) {
@@ -130,6 +135,8 @@ export default function AiShieldResultPanel({
   guardianName = "",
   nonCustodial = true,
   onOpenRealHandoff,
+  realBankDeeplink = null,
+  payerBankName = "Ngân hàng",
 }: AiShieldResultPanelProps) {
   const { t, money, category: categoryLabel, data } = useI18n();
 
@@ -530,6 +537,32 @@ export default function AiShieldResultPanel({
                   <ScanFace className="h-4 w-4 shrink-0" />
                   <span>{t.result.biometricPolicy}</span>
                 </button>
+              ) : nonCustodial && realBankDeeplink && !isInvalidAmount ? (
+                <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:items-center">
+                  <a
+                    href={realBankDeeplink}
+                    className={`inline-flex min-h-[52px] w-full cursor-pointer items-center justify-center gap-2 rounded-2xl px-5 py-3 text-sm font-extrabold text-white shadow-md transition-all hover:brightness-110 active:scale-[0.99] sm:min-h-0 sm:w-auto sm:flex-initial ${
+                      liveExceeded
+                        ? "bg-gradient-to-r from-amber-500 to-orange-600 shadow-amber-500/25"
+                        : "bg-gradient-to-r from-[#a50064] to-[#d82d8b] shadow-[#a50064]/25"
+                    }`}
+                  >
+                    <ExternalLink className="h-4 w-4 shrink-0" />
+                    <span>
+                      Mở App {payerBankName} chuyển thật ({money(parsedAmount)})
+                    </span>
+                  </a>
+                  {onOpenRealHandoff && (
+                    <button
+                      type="button"
+                      onClick={onOpenRealHandoff}
+                      className="inline-flex min-h-11 w-full cursor-pointer items-center justify-center gap-1.5 rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-bold text-emerald-800 transition-colors hover:bg-emerald-100 sm:w-auto"
+                    >
+                      <span>Xem mã VietQR</span>
+                      <ArrowRight className="h-3.5 w-3.5 shrink-0" />
+                    </button>
+                  )}
+                </div>
               ) : nonCustodial && onOpenRealHandoff ? (
                 <button
                   type="button"
@@ -541,7 +574,7 @@ export default function AiShieldResultPanel({
                       : "bg-gradient-to-r from-[#a50064] to-[#d82d8b] shadow-[#a50064]/25"
                   }`}
                 >
-                  <span>Chuyển tiền thật qua App Ngân hàng / VietQR ({money(parsedAmount)})</span>
+                  <span>Chọn ngân hàng nhận &amp; mở VietQR ({money(parsedAmount)})</span>
                   <ArrowRight className="h-4 w-4 shrink-0" />
                 </button>
               ) : (

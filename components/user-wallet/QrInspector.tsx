@@ -5,7 +5,10 @@ import {
   AlertTriangle,
   ArrowRight,
   Ban,
+  Check,
   CheckCircle2,
+  Copy,
+  ExternalLink,
   Fingerprint,
   Landmark,
   Loader2,
@@ -27,6 +30,8 @@ import {
 } from "@/lib/qr/vietqr-inspector";
 import type { TlvField } from "@/lib/qr/emvco";
 import { parseVietQr, toPayeeDraftFromQr } from "@/lib/vietqr";
+import { findInstitution, PAYER_BANK_APPS, type PayeeInstitutionCode } from "@/lib/payments/banks";
+import { buildBankTransferDeepLink } from "@/lib/payments/bank-deeplinks";
 import { requestTransactionAnalysis } from "@/lib/aws/pipeline-trace";
 import { expandBlacklistForText, mergeBlacklist } from "@/lib/wallet/blacklist-patterns";
 import { ANOMALY_CLUSTER_PATTERN } from "@/lib/ops/anomaly-cluster";
@@ -75,6 +80,8 @@ export interface QrInspectorProps {
   onRealTransfer?: (check: QrCheckResult) => void;
   /** Chế độ Tiền thật Non-Custodial: không chặn ghi nhận thanh toán theo số dư ví ảo 0đ. */
   nonCustodial?: boolean;
+  /** App ngân hàng nguồn đã liên kết của người dùng (vd "ICB" = VietinBank) để mở thẳng chuyển tiền 1 chạm. */
+  preferredPayerApp?: PayeeInstitutionCode | null;
 }
 
 type ImageStatus = "idle" | "decoding" | "decoded" | "unsupported" | "not-found";
@@ -162,6 +169,7 @@ export default function QrInspector({
   onExternalPayloadHandled,
   onRealTransfer,
   nonCustodial = true,
+  preferredPayerApp = null,
 }: QrInspectorProps) {
   const { t, money, category: categoryLabel, data } = useI18n();
   const features = useFeatureState();
@@ -173,6 +181,9 @@ export default function QrInspector({
   const [context, setContext] = useState<ContextState>({ status: "idle", score: null, trace: null });
   const [imageStatus, setImageStatus] = useState<ImageStatus>("idle");
   const [amountText, setAmountText] = useState("");
+  const [memoOverride, setMemoOverride] = useState<string | null>(null);
+  const [copiedTransferInfo, setCopiedTransferInfo] = useState(false);
+  const [selectedPayerApp, setSelectedPayerApp] = useState<PayeeInstitutionCode | null>(null);
   const [ticketId, setTicketId] = useState<string | null>(null);
   const [paidCheckId, setPaidCheckId] = useState<string | null>(null);
   const [payError, setPayError] = useState<string | null>(null);
@@ -236,6 +247,8 @@ export default function QrInspector({
     setPayError(null);
     setTicketId(null);
     setPaidCheckId(null);
+    setMemoOverride(null);
+    setCopiedTransferInfo(false);
     setLastQrPayload(text);
 
     const initialAmount = report.decoded?.amount ?? 0;
@@ -367,6 +380,51 @@ export default function QrInspector({
   /** Có người nhận NAPAS hợp lệ (tag 38 + CRC-16 đúng) để mở app ngân hàng hay không. */
   const realPayee = activeCheck ? toPayeeDraftFromQr(parseVietQr(activeCheck.report.payload)) : null;
   const crcBroken = Boolean(decoded?.crc.present && !decoded.crc.valid);
+
+  // App ngân hàng của NGƯỜI TRẢ: ưu tiên lựa chọn tay → ngân hàng đã liên kết trên thẻ → VietinBank/VCB.
+  const activePayerInstitution = (() => {
+    const manual = findInstitution(selectedPayerApp);
+    if (manual && manual.kind === "BANK") return manual;
+    const preferred = findInstitution(preferredPayerApp);
+    if (preferred && preferred.kind === "BANK") return preferred;
+    return findInstitution("ICB") ?? PAYER_BANK_APPS[0];
+  })();
+
+  const qrMemoValue = memoOverride !== null ? memoOverride : (decoded?.purpose ?? realPayee?.memo ?? "");
+
+  // DeepLink VietQR App-to-App tự động điền sẵn STK + Ngân hàng nhận + đúng số tiền + nội dung!
+  const directQrBankDeeplink = (() => {
+    if (!activeCheck || !realPayee || activeCheck.verdict === "DANGER" || activeCheck.amount <= 0) return null;
+    const receiveInst = findInstitution(realPayee.institutionCode);
+    if (!receiveInst || !activePayerInstitution) return null;
+    return buildBankTransferDeepLink({
+      appId: activePayerInstitution.slug,
+      bankBin: receiveInst.bin,
+      accountNumber: realPayee.accountNumber,
+      amount: Math.round(activeCheck.amount),
+      memo: qrMemoValue || "TrustPay QR",
+      accountName: realPayee.accountName,
+    });
+  })();
+
+  const handleCopyQrTransferInfo = async () => {
+    if (!realPayee || !activeCheck) return;
+    const receiveInst = findInstitution(realPayee.institutionCode);
+    const lines = [
+      `Ngan hang: ${receiveInst?.shortName ?? realPayee.institutionCode}`,
+      `STK: ${realPayee.accountNumber}`,
+      ...(realPayee.accountName ? [`Chu TK: ${realPayee.accountName}`] : []),
+      ...(activeCheck.amount > 0 ? [`So tien: ${activeCheck.amount}`] : []),
+      ...(qrMemoValue ? [`Noi dung: ${qrMemoValue}`] : []),
+    ].join("\n");
+    try {
+      await navigator.clipboard.writeText(lines);
+      setCopiedTransferInfo(true);
+      window.setTimeout(() => setCopiedTransferInfo(false), 2000);
+    } catch {
+      // Bỏ qua nếu trình duyệt chặn clipboard.
+    }
+  };
 
   const handlePay = () => {
     if (!activeCheck) return;
@@ -619,65 +677,158 @@ export default function QrInspector({
               {t.qr.paid(money(activeCheck.amount), data(qrRecipientLabel(activeCheck.report)))}
             </div>
           ) : (
-            <div className="space-y-2 rounded-2xl border border-slate-200 bg-white p-3">
-              <label htmlFor="tp-qr-amount" className="text-[11px] font-bold tracking-wide text-slate-500 uppercase">
-                {t.qr.amountInput}
-              </label>
-              <input
-                id="tp-qr-amount"
-                inputMode="numeric"
-                value={amountText}
-                readOnly={decoded?.amount !== null && decoded?.amount !== undefined}
-                onChange={(event) => setAmountText(event.target.value.replace(/[^\d]/g, "").slice(0, 10))}
-                className="w-full rounded-xl border border-slate-200 bg-slate-50/60 px-3 py-2 font-mono text-sm text-slate-900 focus:border-[#d82d8b] focus:bg-white focus:ring-4 focus:ring-pink-100 focus:outline-none read-only:cursor-not-allowed read-only:opacity-80"
-              />
+            <div className="space-y-3 rounded-2xl border border-slate-200 bg-white p-3.5">
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <div>
+                  <label htmlFor="tp-qr-amount" className="mb-1 block text-[11px] font-bold tracking-wide text-slate-500 uppercase">
+                    {t.qr.amountInput}
+                  </label>
+                  <input
+                    id="tp-qr-amount"
+                    inputMode="numeric"
+                    value={amountText}
+                    readOnly={decoded?.amount !== null && decoded?.amount !== undefined}
+                    onChange={(event) => setAmountText(event.target.value.replace(/[^\d]/g, "").slice(0, 10))}
+                    placeholder="Nhập số tiền (VNĐ)"
+                    className="w-full rounded-xl border border-slate-200 bg-slate-50/60 px-3 py-2 font-mono text-sm font-bold text-slate-900 focus:border-[#d82d8b] focus:bg-white focus:ring-4 focus:ring-pink-100 focus:outline-none read-only:cursor-not-allowed read-only:opacity-80"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="tp-qr-memo" className="mb-1 block text-[11px] font-bold tracking-wide text-slate-500 uppercase">
+                    Nội dung chuyển khoản
+                  </label>
+                  <input
+                    id="tp-qr-memo"
+                    maxLength={25}
+                    value={qrMemoValue}
+                    onChange={(event) => setMemoOverride(event.target.value)}
+                    placeholder="VD: Thanh toan quan an"
+                    className="w-full rounded-xl border border-slate-200 bg-slate-50/60 px-3 py-2 font-mono text-sm text-slate-900 focus:border-[#d82d8b] focus:bg-white focus:ring-4 focus:ring-pink-100 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              {/* Chọn App Ngân hàng của người trả để mở thẳng (mặc định theo ngân hàng đã liên kết) */}
+              {realPayee && (
+                <div>
+                  <label htmlFor="tp-qr-payer-app" className="mb-1 block text-[11px] font-bold tracking-wide text-slate-500 uppercase">
+                    Mở bằng App Ngân hàng của bạn
+                  </label>
+                  <select
+                    id="tp-qr-payer-app"
+                    value={activePayerInstitution?.code ?? "ICB"}
+                    onChange={(event) => {
+                      const next = findInstitution(event.target.value);
+                      if (next && next.kind === "BANK") setSelectedPayerApp(next.code);
+                    }}
+                    className="w-full cursor-pointer rounded-xl border border-slate-200 bg-slate-50/60 px-3 py-2 text-sm font-semibold text-slate-900 focus:border-[#d82d8b] focus:bg-white focus:outline-none"
+                  >
+                    {PAYER_BANK_APPS.map((bank) => (
+                      <option key={bank.code} value={bank.code}>
+                        {bank.shortName} ({bank.slug})
+                        {["icb", "bidv", "acb", "mb"].includes(bank.slug) ? " · Tự điền sẵn STK & số tiền" : ""}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
               {budgetRemaining !== null && activeCheck.amount > budgetRemaining && (
                 <p className="text-[11px] font-semibold text-amber-700">
                   {t.qr.overBudget(categoryLabel(activeCheck.category), money(Math.max(0, budgetRemaining)))}
                 </p>
               )}
               {payError && <p className="text-[11px] font-semibold text-rose-700">{payError}</p>}
-              {onRealTransfer && (
-                <>
-                  <button
-                    type="button"
-                    data-testid="tp-qr-open-bank"
-                    disabled={!realPayee || activeCheck.amount <= 0 || context.status === "pending"}
-                    onClick={() => onRealTransfer(activeCheck)}
-                    className="inline-flex w-full cursor-pointer items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-[#a50064] to-[#d82d8b] px-4 py-3 text-sm font-bold text-white shadow-md shadow-[#a50064]/25 transition-all hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    <Landmark className="h-4 w-4" />
-                    {t.qrReal.openBank}
-                  </button>
-                  <p className={`text-[11px] ${realPayee ? "text-slate-500" : "font-semibold text-amber-700"}`}>
-                    {crcBroken ? t.qrReal.crcBroken : realPayee ? t.qrReal.hint : t.qrReal.noPayee}
-                  </p>
-                </>
-              )}
-              {needsFace ? (
+
+              {/* Cổng Thông tư 50 NHNN: nếu bắt buộc sinh trắc học (> 10tr hoặc > 20tr/ngày) thì phải xác thực TRƯỚC khi mở App Ngân hàng */}
+              {context.status === "pending" ? (
+                <button
+                  type="button"
+                  disabled
+                  className="inline-flex min-h-12 w-full cursor-wait items-center justify-center gap-2 rounded-2xl bg-slate-200 px-4 py-3 text-sm font-bold text-slate-600"
+                >
+                  <ShieldCheck className="h-4 w-4 animate-pulse text-[#a50064]" />
+                  <span>Đang kiểm tra an toàn Lá chắn AI…</span>
+                </button>
+              ) : needsFace ? (
                 <button
                   type="button"
                   onClick={() => onRequestBiometric(activeCheck)}
-                  className="inline-flex w-full cursor-pointer items-center justify-center gap-2 rounded-2xl bg-sky-600 px-4 py-3 text-sm font-bold text-white transition-colors hover:bg-sky-700"
+                  className="inline-flex min-h-12 w-full cursor-pointer items-center justify-center gap-2 rounded-2xl bg-sky-600 px-4 py-3 text-sm font-bold text-white transition-colors hover:bg-sky-700"
                 >
                   <Fingerprint className="h-4 w-4" />
                   {t.qr.verifyFace}
                 </button>
+              ) : directQrBankDeeplink && activePayerInstitution ? (
+                <div className="space-y-2">
+                  {/* Nút chính 1 chạm: mở thẳng App Ngân hàng (VietinBank / MB / BIDV / ACB…) đã điền sẵn STK + số tiền! */}
+                  <a
+                    href={directQrBankDeeplink}
+                    data-testid="tp-qr-open-bank"
+                    className="inline-flex min-h-12 w-full cursor-pointer items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-[#a50064] to-[#d82d8b] px-4 py-3 text-sm font-extrabold text-white shadow-md shadow-[#a50064]/25 transition-all hover:brightness-110 active:scale-[0.99]"
+                  >
+                    <ExternalLink className="h-4 w-4 shrink-0" />
+                    <span>
+                      Mở App {activePayerInstitution.shortName} &amp; điền sẵn ({money(activeCheck.amount)})
+                    </span>
+                  </a>
+                  <p className="text-[11px] leading-relaxed text-slate-600">
+                    Mở thẳng <strong>{activePayerInstitution.shortName}</strong> → bạn đăng nhập FaceID / mật khẩu → thông tin
+                    STK &amp; số tiền <strong>{money(activeCheck.amount)}</strong> được truyền sẵn để bạn xác nhận chuyển thật.
+                  </p>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyQrTransferInfo()}
+                      className="inline-flex min-h-10 cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-bold text-slate-700 transition-colors hover:bg-slate-100"
+                    >
+                      {copiedTransferInfo ? (
+                        <Check className="h-3.5 w-3.5 text-emerald-600" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5" />
+                      )}
+                      <span>{copiedTransferInfo ? "Đã chép STK & số tiền" : "Sao chép STK & số tiền"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={activeCheck.amount <= 0}
+                      onClick={handlePay}
+                      className="inline-flex min-h-10 cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-bold text-emerald-800 transition-colors hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      <span>Đã chuyển xong (ghi sổ)</span>
+                    </button>
+                  </div>
+                  {onRealTransfer && (
+                    <button
+                      type="button"
+                      onClick={() => onRealTransfer(activeCheck)}
+                      className="inline-flex w-full cursor-pointer items-center justify-center gap-1.5 py-1 text-[11px] font-semibold text-[#a50064] hover:underline"
+                    >
+                      <Landmark className="h-3.5 w-3.5" />
+                      <span>Mở sang màn hình Chuyển tiền đầy đủ (xem VietQR động / MoMo)</span>
+                    </button>
+                  )}
+                </div>
               ) : (
-                <button
-                  type="button"
-                  disabled={activeCheck.amount <= 0 || context.status === "pending"}
-                  onClick={handlePay}
-                  className={
-                    onRealTransfer
-                      ? "inline-flex w-full cursor-pointer items-center justify-center gap-2 rounded-2xl border border-slate-200 bg-white px-4 py-2.5 text-xs font-semibold text-slate-600 transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
-                      : "inline-flex w-full cursor-pointer items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-[#a50064] to-[#d82d8b] px-4 py-3 text-sm font-bold text-white shadow-md shadow-[#a50064]/25 transition-all hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-50"
-                  }
-                >
-                  {onRealTransfer ? t.qrReal.walletPay(money(activeCheck.amount)) : t.qr.pay(money(activeCheck.amount))}
-                  <ArrowRight className="h-4 w-4" />
-                </button>
+                <>
+                  {onRealTransfer && (
+                    <p className="text-[11px] font-semibold text-amber-700">
+                      {crcBroken ? t.qrReal.crcBroken : activeCheck.amount <= 0 ? "Nhập số tiền cần chuyển ở ô trên để mở App Ngân hàng." : t.qrReal.noPayee}
+                    </p>
+                  )}
+                  <button
+                    type="button"
+                    disabled={activeCheck.amount <= 0}
+                    onClick={handlePay}
+                    className="inline-flex w-full cursor-pointer items-center justify-center gap-2 rounded-2xl border border-slate-200 bg-white px-4 py-2.5 text-xs font-semibold text-slate-600 transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {nonCustodial ? `Ghi nhận chi tiêu (${money(activeCheck.amount)})` : t.qr.pay(money(activeCheck.amount))}
+                    <ArrowRight className="h-4 w-4" />
+                  </button>
+                </>
               )}
+
               {activeCheck.policy.requireBiometric && (
                 <p className="text-[11px] text-slate-500">
                   {needsFace ? t.qr.needBiometric : t.qr.faceVerified}

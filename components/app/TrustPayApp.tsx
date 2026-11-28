@@ -91,6 +91,7 @@ import QrInspector, { type QrCheckResult } from "@/components/user-wallet/QrInsp
 import SecurityFinOpsPanel from "@/components/finops/SecurityFinOpsPanel";
 // Vòng 3 — Non-Custodial AI Security Layer: Real VietQR Handoff + MoMo SDK Embedded
 import { findInstitution } from "@/lib/payments/banks";
+import { buildBankTransferDeepLink } from "@/lib/payments/bank-deeplinks";
 import { derivePaymentMemo, type PayeeDetails } from "@/lib/payments/vietqr-builder";
 import {
   createDecisionToken,
@@ -771,7 +772,7 @@ export default function TrustPayApp() {
     }
 
     // Vòng 4: Paste-to-Pay / Danh bạ 1 chạm → AN TOÀN thì cuộn thẳng tới mã VietQR thật.
-    if (pendingHandoffFocusRef.current) {
+    if (pendingHandoffFocusRef.current || (!isRisky && !highRiskHold && payee && !requireBiometric)) {
       pendingHandoffFocusRef.current = false;
       if (!isRisky && !highRiskHold && payee) {
         focusArea("tp-real-handoff");
@@ -2234,6 +2235,29 @@ export default function TrustPayApp() {
       </div>
     ) : null;
 
+  const payerInstitutionForDeeplink = (() => {
+    const preferred = defaultSource ? findInstitution(defaultSource.institutionCode) : undefined;
+    if (preferred && preferred.kind === "BANK") return preferred;
+    const payeeInst = transfer?.payee ? findInstitution(transfer.payee.institutionCode) : undefined;
+    if (payeeInst && payeeInst.kind === "BANK") return payeeInst;
+    return findInstitution("ICB") ?? findInstitution("VCB");
+  })();
+
+  const directRealBankDeeplink = (() => {
+    if (handoffState.kind !== "ready" || !transfer?.payee || samplePayee || qrNeedsUnlock) return null;
+    const receiveInst = findInstitution(transfer.payee.institutionCode);
+    if (!receiveInst || !payerInstitutionForDeeplink) return null;
+    const memoForLink = transfer.memo ?? derivePaymentMemo(transfer.commandText);
+    return buildBankTransferDeepLink({
+      appId: payerInstitutionForDeeplink.slug,
+      bankBin: receiveInst.bin,
+      accountNumber: transfer.payee.accountNumber,
+      amount: transfer.analysis.parsedAmount > 0 ? Math.round(transfer.analysis.parsedAmount) : null,
+      memo: memoForLink,
+      accountName: transfer.payee.accountName,
+    });
+  })();
+
   const resultPanel = (
     <AiShieldResultPanel
       analysis={transfer?.analysis ?? null}
@@ -2256,6 +2280,8 @@ export default function TrustPayApp() {
       reportReady={Boolean(transfer?.reportText)}
       guardianName={wallet.guardian.name}
       nonCustodial={nonCustodial}
+      realBankDeeplink={directRealBankDeeplink}
+      payerBankName={payerInstitutionForDeeplink?.shortName ?? "Ngân hàng"}
       onOpenRealHandoff={() => {
         if (transfer?.payee) {
           focusArea("tp-real-handoff");
@@ -2336,6 +2362,7 @@ export default function TrustPayApp() {
         onExternalPayloadHandled={() => setQrExternal(null)}
         onRealTransfer={handleQrRealTransfer}
         nonCustodial={nonCustodial}
+        preferredPayerApp={defaultSource?.institutionCode ?? null}
       />
     </div>
   );

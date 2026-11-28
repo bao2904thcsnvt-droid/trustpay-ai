@@ -465,6 +465,27 @@ export default function RealPaymentHandoff({
         </span>
       </div>
 
+      {/* Thanh hướng dẫn 2 bước Non-Custodial rõ ràng */}
+      <div className="mt-3 grid grid-cols-1 gap-2 rounded-2xl border border-emerald-200/80 bg-emerald-50/70 p-3 text-xs sm:grid-cols-2">
+        <div className="flex items-start gap-2">
+          <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-emerald-600 text-[10px] font-extrabold text-white">
+            ✓
+          </span>
+          <p className="leading-snug text-emerald-950">
+            <strong>Bước 1 (Đã xong):</strong> Lá chắn AI xác nhận an toàn &amp; sinh VietQR + DeepLink tự điền sẵn.
+          </p>
+        </div>
+        <div className="flex items-start gap-2">
+          <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[#a50064] text-[10px] font-extrabold text-white">
+            2
+          </span>
+          <p className="leading-snug text-slate-800">
+            <strong>Bước 2 (Chuyển thật):</strong> Bấm <strong>Mở App {payerInstitution.shortName}</strong> bên dưới → xác
+            nhận Smart OTP / FaceID trên app ngân hàng.
+          </p>
+        </div>
+      </div>
+
       <div className="mt-4 grid grid-cols-1 gap-5 md:grid-cols-[auto_minmax(0,1fr)]">
         {/* Mã QR quét được thật */}
         <div className="flex flex-col items-center gap-2">
@@ -614,13 +635,11 @@ export default function RealPaymentHandoff({
           <div className="grid grid-cols-1 gap-2 lg:grid-cols-3">
             <a
               href={deeplink}
-              target="_blank"
-              rel="noopener noreferrer"
               onClick={handleOpenBank}
               className={`${buttonBase} bg-gradient-to-r from-[#a50064] to-[#d82d8b] text-white shadow-md shadow-[#a50064]/25 hover:brightness-110`}
             >
               <ExternalLink className="h-4 w-4 shrink-0" />
-              <span className="text-center">{t.handoff.openBank}</span>
+              <span className="text-center">Mở App {payerInstitution.shortName}</span>
             </a>
             <button
               type="button"

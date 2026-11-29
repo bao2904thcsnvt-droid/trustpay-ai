@@ -15,6 +15,8 @@
  */
 import { POST as bankSyncPost, GET as bankSyncGet } from "../app/api/bank/sync/route";
 import { POST as analyzePost } from "../app/api/analyze/route";
+import { GET as healthGet } from "../app/api/health/route";
+import { checkRateLimit, resetRateLimiter } from "../lib/security/rate-limit";
 import { createRealWalletState } from "../lib/wallet/defaults";
 import { sanitizeRealWalletState } from "../lib/wallet/wallet-schema";
 import { bankSyncTransactionId, recordBankSyncTransaction } from "../lib/wallet/wallet-reducers";
@@ -625,6 +627,40 @@ async function main() {
       if (prevSecret === undefined) delete process.env.WEBHOOK_SECRET_KEY;
       else process.env.WEBHOOK_SECRET_KEY = prevSecret;
     }
+  });
+
+  // E2E-10: Production Healthcheck `/api/health` & Anti-DDoS Rate Limiter (HTTP 429)
+  await runCase("E2E-10", "Healthcheck /api/health (không lộ secret) & Rate Limiter bảo vệ quota AI (429)", async (c) => {
+    const healthRes = await healthGet();
+    c.eq(healthRes.status, 200, "GET /api/health trả HTTP 200");
+    const healthJson = (await healthRes.json()) as {
+      ok: boolean;
+      service: string;
+      mode: string;
+      compliance: { singleTxnThresholdVnd: number; dailyCumulativeThresholdVnd: number; decree13PrivacyPath: string };
+      engines: { rateLimitEnabled: boolean; persistentSyncStore: string };
+    };
+    c.ok(healthJson.ok, "/api/health báo ok=true");
+    c.eq(healthJson.service, "trustpay-ai", "Đúng tên dịch vụ trustpay-ai");
+    c.eq(healthJson.mode, "non-custodial", "Khẳng định kiến trúc non-custodial");
+    c.eq(healthJson.compliance.singleTxnThresholdVnd, 10_000_000, "Đúng ngưỡng 10 triệu/lần TT 50 NHNN");
+    c.eq(healthJson.compliance.decree13PrivacyPath, "/privacy", "Trỏ đúng trang Nghị định 13 /privacy");
+    c.ok(healthJson.engines.rateLimitEnabled, "Báo rateLimitEnabled=true");
+
+    // Kiểm tra bộ giới hạn trượt theo IP (x-forwarded-for)
+    resetRateLimiter();
+    const ipReq = () =>
+      new Request("http://localhost:3000/api/analyze", {
+        method: "POST",
+        headers: { "x-forwarded-for": "203.0.113.77" },
+      });
+    const r1 = checkRateLimit(ipReq(), { bucket: "e2e-test", limit: 2, windowMs: 60_000 });
+    const r2 = checkRateLimit(ipReq(), { bucket: "e2e-test", limit: 2, windowMs: 60_000 });
+    const r3 = checkRateLimit(ipReq(), { bucket: "e2e-test", limit: 2, windowMs: 60_000 });
+    c.ok(r1.allowed && r2.allowed, "Cho phép trong hạn mức cửa sổ trượt");
+    c.ok(!r3.allowed, "Chặn vượt hạn mức (allowed=false)");
+    c.ge(r3.retryAfterSec, 1, "Trả kèm Retry-After >= 1 giây");
+    resetRateLimiter();
   });
 
   console.log("\n────────────────────────────────────────────────────────────────────────");

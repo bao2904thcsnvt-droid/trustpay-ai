@@ -4,6 +4,7 @@ import {
   CompareFacesCommand,
 } from "@aws-sdk/client-rekognition";
 import type { VerifyFaceRequest, VerifyFaceResponse } from "@/types/trustpay";
+import { checkRateLimit } from "@/lib/security/rate-limit";
 
 /** Ngưỡng độ khớp tối thiểu (Rekognition CompareFaces). */
 const SIMILARITY_THRESHOLD = 80;
@@ -38,6 +39,24 @@ function faceTelemetryHeaders(
 }
 
 export async function POST(request: Request) {
+  const limit = checkRateLimit(request, { bucket: "verify-face", limit: 20, windowMs: 60_000 });
+  if (!limit.allowed) {
+    return NextResponse.json(
+      {
+        matched: false,
+        similarity: 0,
+        message: `Quá nhiều lượt xác thực sinh trắc học. Vui lòng thử lại sau ${limit.retryAfterSec} giây.`,
+      } satisfies VerifyFaceResponse,
+      {
+        status: 429,
+        headers: {
+          "retry-after": String(limit.retryAfterSec),
+          "cache-control": "no-store",
+        },
+      },
+    );
+  }
+
   const startedAt = performance.now();
   let body: VerifyFaceRequest = { selfieBase64: "" };
   try {

@@ -80,9 +80,9 @@ jobs:
       - name: npm run lint
         run: npm run lint
 
-  # ② Bộ kiểm thử đối kháng: 15 kịch bản lừa đảo + 20 kịch bản Prompt Injection.
+  # ② Bộ kiểm thử đối kháng + E2E ngân hàng thật (37 fraud + 20 injection + 9 real-banking E2E).
   adversarial-tests:
-    name: "② Fraud & Prompt-Injection suites"
+    name: "② Fraud, Injection & Real-Banking E2E"
     needs: typecheck
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -103,16 +103,20 @@ jobs:
         run: npm run test:fraud -- --strict 2>&1 | tee fraud-report.txt
 
       - name: npm run test:injection -- --strict (kiểm thử Prompt Injection / Jailbreak)
-        # Vẫn chạy khi test:fraud lỗi để hiển thị đủ cả hai báo cáo.
+        # Vẫn chạy khi test:fraud lỗi để hiển thị đủ các báo cáo.
         if: ${{ !cancelled() }}
         run: npm run test:injection -- --strict 2>&1 | tee injection-report.txt
+
+      - name: npm run test:e2e (kiểm thử 9 luồng ngân hàng thật E2E)
+        if: ${{ !cancelled() }}
+        run: npm run test:e2e 2>&1 | tee e2e-report.txt
 
       - name: Publish job summary
         if: ${{ !cancelled() }}
         run: |
           {
-            echo "## 🛡️ TrustPay AI — Kiểm thử đối kháng"
-            for report in fraud-report.txt injection-report.txt; do
+            echo "## 🛡️ TrustPay AI — Kiểm thử Đối kháng & Ngân hàng Thật (E2E)"
+            for report in fraud-report.txt injection-report.txt e2e-report.txt; do
               if [ -f "$report" ]; then
                 echo ""
                 echo "### ${report%.txt}"
@@ -131,6 +135,7 @@ jobs:
           path: |
             fraud-report.txt
             injection-report.txt
+            e2e-report.txt
           if-no-files-found: ignore
           retention-days: 14
 

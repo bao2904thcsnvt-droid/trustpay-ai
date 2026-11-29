@@ -33,12 +33,29 @@ const jetBrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
+  metadataBase: new URL(process.env.NEXT_PUBLIC_APP_URL || "https://trustpay-ai-dun.vercel.app"),
   title: "TrustPay AI — Ví Thông Minh & Lá Chắn Chống Lừa Đảo",
   description:
-    "Ứng dụng thanh toán hợp nhất với Lá chắn AI bảo vệ mọi giao dịch chuyển khoản, rút tiền liên ngân hàng và quét mã QR theo thời gian thực.",
+    "Ứng dụng thanh toán hợp nhất Non-Custodial với Lá chắn AI bảo vệ mọi giao dịch chuyển khoản thật, quét mã VietQR mở thẳng App Ngân hàng và tuân thủ Thông tư 50 NHNN.",
   // PWA: cài lên màn hình chính như ứng dụng (Android/Chrome/Edge + iOS Safari).
   applicationName: "TrustPay AI",
   manifest: "/manifest.json",
+  openGraph: {
+    type: "website",
+    locale: "vi_VN",
+    siteName: "TrustPay AI",
+    title: "TrustPay AI — Lá Chắn AI Chống Lừa Đảo & Thanh Toán Thật",
+    description:
+      "Quét VietQR kiểm tra an toàn bằng AI & mở thẳng App Ngân hàng điền sẵn STK, số tiền. Đồng bộ số dư thật SePay/Casso, ELA soi bill giả và chuỗi kiểm toán SHA-256.",
+    images: [{ url: "/icons/icon-512.png", width: 512, height: 512, alt: "TrustPay AI Shield" }],
+  },
+  twitter: {
+    card: "summary",
+    title: "TrustPay AI — Lá Chắn AI Chống Lừa Đảo & Thanh Toán Thật",
+    description:
+      "Quét VietQR check an toàn AI, 1 chạm mở thẳng App Ngân hàng điền sẵn số tiền, tuân thủ Thông tư 50 NHNN & Nghị định 13/2023.",
+    images: ["/icons/icon-512.png"],
+  },
   icons: {
     icon: [
       { url: "/icons/icon-192.png", sizes: "192x192", type: "image/png" },

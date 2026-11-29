@@ -33,6 +33,7 @@ import {
   redactForPrompt,
   redactJsonForPrompt,
 } from "@/lib/security/prompt-redaction";
+import { checkRateLimit } from "@/lib/security/rate-limit";
 
 /**
  * Telemetry vận hành trả qua HTTP header (KHÔNG chèn vào JSON hợp đồng):
@@ -461,6 +462,25 @@ function buildSmartFallbackAnalysis(
 }
 
 export async function POST(request: Request) {
+  const limit = checkRateLimit(request, { bucket: "analyze", limit: 60, windowMs: 60_000 });
+  if (!limit.allowed) {
+    return NextResponse.json(
+      {
+        error: "RATE_LIMITED",
+        message: `Hệ thống đang nhận quá nhiều yêu cầu phân tích từ thiết bị này. Vui lòng thử lại sau ${limit.retryAfterSec} giây.`,
+      },
+      {
+        status: 429,
+        headers: {
+          "retry-after": String(limit.retryAfterSec),
+          "x-ratelimit-limit": String(limit.limit),
+          "x-ratelimit-remaining": "0",
+          "cache-control": "no-store",
+        },
+      },
+    );
+  }
+
   const startedAt = performance.now();
   const timings: StageTimings = {
     ocr: null,

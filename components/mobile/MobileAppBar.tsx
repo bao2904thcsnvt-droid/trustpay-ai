@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import Link from "next/link";
 import {
+  Activity,
   AlertTriangle,
   Bell,
   BookOpen,
@@ -252,6 +253,11 @@ export default function MobileAppBar({
                   <InstallAppButton onInstalled={onAppInstalled} />
                 </div>
               )}
+              <Link href="/soc" onClick={() => setOpen(false)} className={item}>
+                <Activity className="h-5 w-5 shrink-0 text-emerald-600" />
+                <span className="min-w-0 flex-1 font-bold">Trung tâm Giám sát SOC Live (/soc)</span>
+                <ChevronRight className="h-4 w-4 shrink-0 text-slate-400" />
+              </Link>
               <Link href="/privacy" onClick={() => setOpen(false)} className={item}>
                 <FileCheck2 className="h-5 w-5 shrink-0 text-sky-600" />
                 <span className="min-w-0 flex-1">Chính sách dữ liệu (NĐ 13/2023)</span>

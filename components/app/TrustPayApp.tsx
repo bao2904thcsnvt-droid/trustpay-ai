@@ -142,6 +142,17 @@ import AiCheckHelper from "@/components/hub/AiCheckHelper";
 import SaveTrustedPayeeCta from "@/components/hub/SaveTrustedPayeeCta";
 import AppLockModal from "@/components/security/AppLockModal";
 import AppLockSettings from "@/components/security/AppLockSettings";
+import TransferSecurityGate from "@/components/security/TransferSecurityGate";
+import {
+  appendSocEvent,
+  createDecoyLinkedAccount,
+  evaluateCurfewTimeLock,
+  evaluateGeoFence,
+  socStore,
+  useSocState,
+  type CurfewDecision,
+  type GeoFenceDecision,
+} from "@/lib/security/soc-store";
 // Vòng 5 — Dark Cinematic Glassmorphism: Hero toàn màn hình + nền video sợi quang.
 import { isStandaloneDisplay, shouldSkipHero, type HeroTarget } from "@/lib/cinematic/cinematic";
 import { useMediaQuery, usePrefersReducedMotion } from "@/lib/hooks/use-media-query";
@@ -288,7 +299,13 @@ export default function TrustPayApp() {
   const { t, lang, money, category, data } = useI18n();
   const wallet = useWalletState();
   const prefs = usePreferences();
+  const soc = useSocState();
   const todayKey = useTodayKey();
+
+  const [geoDecision, setGeoDecision] = useState<GeoFenceDecision | null>(null);
+  const [curfewDecision, setCurfewDecision] = useState<CurfewDecision | null>(null);
+  const [guardianPinVerifiedSessionId, setGuardianPinVerifiedSessionId] = useState<string | null>(null);
+  const [curfewTimerCompletedSessionId, setCurfewTimerCompletedSessionId] = useState<string | null>(null);
 
   const [activeTab, setActiveTab] = useState<AppTab>("user-wallet");
   const [activeAgent, setActiveAgent] = useState<AgentTab>("transfer");
@@ -586,11 +603,77 @@ export default function TrustPayApp() {
     const call = featureStore.getSnapshot().callShield;
     const callStartedMs = call.active && call.startedAt ? Date.parse(call.startedAt) : Number.NaN;
     const duringCall = Number.isFinite(callStartedMs);
-    const result = duringCall
+    const callAdjusted = duringCall
       ? applyCallShieldUplift(rawResult, {
           keywordIds: assessCallRisk(captionsRevealed(nowMs - callStartedMs), "vi").keywordIds,
         })
       : rawResult;
+
+    // Đánh giá Khóa giao dịch theo Vị trí (Geo-Fencing 500m, >= 3.000.000đ) & Giờ giới nghiêm (00:00–05:00 sáng)
+    const socSnap = socStore.getSnapshot();
+    const geoCheck = evaluateGeoFence({
+      amountVnd: callAdjusted.parsedAmount,
+      safeZone: socSnap.safeZone,
+      currentGps: socSnap.lastKnownGps,
+      simulateOutside: socSnap.simulateOutsideSafeZone,
+    });
+    const curfewCheck = evaluateCurfewTimeLock({
+      amountVnd: callAdjusted.parsedAmount,
+      nowMs,
+      simulateCurfew: socSnap.simulateCurfewHour,
+    });
+    setGeoDecision(geoCheck);
+    setCurfewDecision(curfewCheck);
+
+    const result: TransactionAnalysisResponse = geoCheck.triggered
+      ? {
+          ...callAdjusted,
+          requireBiometric: true,
+          scamReport: {
+            ...callAdjusted.scamReport,
+            riskLevel: "HIGH",
+            riskScore: Math.max(callAdjusted.scamReport.riskScore, 85),
+            redFlags: [
+              geoCheck.reason ?? "Giao dịch >= 3.000.000đ ngoài Vùng an toàn (bán kính 500m)",
+              ...callAdjusted.scamReport.redFlags,
+            ],
+          },
+        }
+      : curfewCheck.inCurfewWindow
+        ? { ...callAdjusted, requireBiometric: true }
+        : callAdjusted;
+
+    if (geoCheck.triggered) {
+      appendSocEvent({
+        timestamp: nowIso(nowMs),
+        kind: "GEOFENCE_ALERT",
+        severity: "CRITICAL",
+        title: `Cảnh báo Geo-Fencing: Giao dịch ${money(result.parsedAmount)} ngoài Vùng an toàn (${geoCheck.distanceMeters ?? 0}m > 500m)`,
+        detail: geoCheck.reason ?? "Yêu cầu xác thực Mã PIN Người giám hộ.",
+        amountVnd: result.parsedAmount,
+        gps: socSnap.lastKnownGps ?? (socSnap.safeZone ? { lat: socSnap.safeZone.lat, lng: socSnap.safeZone.lng } : null),
+      });
+    }
+    if (curfewCheck.inCurfewWindow) {
+      appendSocEvent({
+        timestamp: nowIso(nowMs),
+        kind: "CURFEW_LOCK",
+        severity: "WARNING",
+        title: `Khóa Giờ giới nghiêm (00:00–05:00): Tạm khóa 30s + Sinh trắc học (${money(result.parsedAmount)})`,
+        detail: curfewCheck.reason ?? "Bảo vệ chống thao túng tâm lý ban đêm.",
+        amountVnd: result.parsedAmount,
+      });
+    }
+    if (callAdjusted.scamReport.riskLevel === "HIGH") {
+      appendSocEvent({
+        timestamp: nowIso(nowMs),
+        kind: "AI_HIGH_RISK",
+        severity: "CRITICAL",
+        title: `Lá chắn AI chặn lệnh rủi ro cao (${callAdjusted.scamReport.riskScore}/100): ${callAdjusted.scamReport.scamType}`,
+        detail: `Người nhận: ${callAdjusted.recipient} · Số tiền: ${money(callAdjusted.parsedAmount)}`,
+        amountVnd: callAdjusted.parsedAmount,
+      });
+    }
     setLastTrace(meta.trace);
     const snapshot = walletStore.getSnapshot();
     const dailyBefore = computeDailyOutflow(snapshot.transactions, vnDayKey(nowMs));
@@ -639,9 +722,12 @@ export default function TrustPayApp() {
     setMlPrediction(prediction);
     setInvestigation(report);
 
-    const requireBiometric = result.requireBiometric || policy.requireBiometric || report.requireBiometric;
+    const requireBiometric =
+      result.requireBiometric || policy.requireBiometric || report.requireBiometric || curfewCheck.requireBiometric;
     const highRiskHold =
-      requireBiometric && Math.max(result.scamReport.riskScore, report.finalScore) >= HIGH_RISK_HOLD_SCORE;
+      !geoCheck.triggered &&
+      requireBiometric &&
+      Math.max(result.scamReport.riskScore, report.finalScore) >= HIGH_RISK_HOLD_SCORE;
 
     recordAudit("ANALYSIS", {
       decision: highRiskHold ? "HOLD_GUARDIAN" : report.finalLevel === "LOW" ? "ALLOW" : "REVIEW",
@@ -830,6 +916,14 @@ export default function TrustPayApp() {
         receiptOcr: Boolean(options?.receiptOcr),
         bankCode: session.payee?.institutionCode ?? "EXTERNAL",
         riskLevel: session.analysis.scamReport.riskLevel,
+      });
+      appendSocEvent({
+        timestamp: nowIso(nowMs),
+        kind: "REAL_TRANSFER",
+        severity: "INFO",
+        title: `Hoàn tất giao dịch tiền thật: ${money(amount)} → ${session.analysis.recipient}`,
+        detail: `Danh mục: ${session.category} · Ngân hàng nhận: ${session.payee?.institutionCode ?? "NAPAS 24/7"}`,
+        amountVnd: amount,
       });
     }
     setTransfer((prev) => (prev && prev.id === session.id ? { ...prev, status: "completed" } : prev));
@@ -1289,6 +1383,14 @@ export default function TrustPayApp() {
       riskScore: check.finalScore,
     });
     walletStore.setState((state) => upsertTicket(state, ticket));
+    appendSocEvent({
+      timestamp: ticket.timestamp,
+      kind: "QR_BLOCKED",
+      severity: "CRITICAL",
+      title: `Chặn mã QR giả / nguy hiểm (${ticket.ticketId} · Risk ${ticket.riskScore}/100)`,
+      detail: ticket.summary,
+      amountVnd: check.amount,
+    });
     showToast({ type: "warning", title: t.toastExt.qrBlocked(ticket.ticketId), description: t.toastExt.qrBlockedDesc });
     return ticket.ticketId;
   };
@@ -1325,6 +1427,14 @@ export default function TrustPayApp() {
         category: check.category,
         channel: "QR",
         riskLevel: check.finalLevel,
+      });
+      appendSocEvent({
+        timestamp: nowIso(nowMs),
+        kind: "REAL_TRANSFER",
+        severity: "INFO",
+        title: `Thanh toán VietQR thật: ${money(check.amount)} → ${recipient}`,
+        detail: `Danh mục: ${check.category} · Kênh: Quét mã VietQR trực tiếp`,
+        amountVnd: check.amount,
       });
     }
     const decodedQr = check.report.decoded;
@@ -2135,13 +2245,26 @@ export default function TrustPayApp() {
     }
   }, [workspaceHidden, heroShown]);
 
-  // Vòng 3 — chỉ mở chuyển tiền THẬT khi AN TOÀN (đã qua sinh trắc nếu bắt buộc) hoặc Người giám hộ cho phép.
+  // Vòng 3 — chỉ mở chuyển tiền THẬT khi AN TOÀN (đã qua sinh trắc nếu bắt buộc, đã qua Geo-Fence & Giờ giới nghiêm) hoặc Người giám hộ cho phép.
   const handoffState: HandoffState = (() => {
     if (!transfer || transfer.status === "cancelled") return { kind: "hidden" };
     if (transfer.status === "guardian_blocked" || transfer.status === "ops_blocked") {
       return { kind: "locked", reason: "blocked" };
     }
-    const guardianApproved = transfer.status === "completed" && transfer.guardianDecidedAt !== null;
+    const geoGuardianApproved = Boolean(geoDecision?.triggered) && guardianPinVerifiedSessionId === transfer.id;
+    if (geoDecision?.triggered && !geoGuardianApproved) {
+      return { kind: "locked", reason: "risk" };
+    }
+    if (curfewDecision?.inCurfewWindow) {
+      if (curfewTimerCompletedSessionId !== transfer.id) {
+        return { kind: "locked", reason: "risk" };
+      }
+      if (!transfer.biometricVerified && transfer.status !== "completed") {
+        return { kind: "locked", reason: "biometric" };
+      }
+    }
+    const guardianApproved =
+      (transfer.status === "completed" && transfer.guardianDecidedAt !== null) || geoGuardianApproved;
     const assessedSafe =
       transfer.analysis.scamReport.riskLevel === "LOW" &&
       transfer.agentLevel === "LOW" &&
@@ -2165,14 +2288,19 @@ export default function TrustPayApp() {
       : null;
 
   // Vòng 4 — Easy/Pro (chế độ nhúng SDK luôn ưu tiên), nguồn tiền mặc định, khóa sinh trắc học, người nhận mẫu.
+  // Khi kích hoạt Két sắt mồi (Duress PIN), giao diện tự chuyển mượt sang Ví mồi 350.000đ không để lộ dấu hiệu cảnh báo.
   const nonCustodial = !prefs.demoMode;
   const easyMode = hub.uiMode === "easy" && !embedMode;
-  const realAccounts = hub.linkedAccounts.filter((account) => !account.demo && account.accountNumber !== "");
+  const displayedAccounts = soc.duressActive
+    ? [createDecoyLinkedAccount(hub.linkedAccounts[0]?.holderName)]
+    : hub.linkedAccounts;
+  const displayedDefaultSourceId = soc.duressActive ? "ACC-DECOY-VAULT" : hub.defaultSourceId;
+  const realAccounts = displayedAccounts.filter((account) => !account.demo && account.accountNumber !== "");
   const activeRealAccount =
-    realAccounts.find((account) => account.id === hub.defaultSourceId) ?? realAccounts[0] ?? null;
+    realAccounts.find((account) => account.id === displayedDefaultSourceId) ?? realAccounts[0] ?? null;
   const isBankLinked = activeRealAccount !== null;
   const defaultSource =
-    hub.linkedAccounts.find((account) => account.id === hub.defaultSourceId) ?? hub.linkedAccounts[0];
+    displayedAccounts.find((account) => account.id === displayedDefaultSourceId) ?? displayedAccounts[0];
   const accountStatus = prefs.demoMode
     ? "Chế độ dữ liệu mẫu (Demo)"
     : activeRealAccount
@@ -2259,42 +2387,89 @@ export default function TrustPayApp() {
   })();
 
   const resultPanel = (
-    <AiShieldResultPanel
-      analysis={transfer?.analysis ?? null}
-      walletBalance={wallet.balance}
-      isAnalyzing={isAnalyzing}
-      transactionStatus={transfer?.status ?? "idle"}
-      biometricVerified={transfer?.biometricVerified ?? false}
-      onConfirmTransfer={() => handleConfirmTransfer()}
-      onRequestBiometric={handleRequestTransferBiometric}
-      onCancelTransaction={handleCancelTransfer}
-      trace={transfer?.trace ?? null}
-      effectiveCategory={transfer?.category}
-      requireBiometric={transfer?.requireBiometric}
-      policy={transfer?.policy ?? null}
-      budgets={wallet.budgets}
-      reallocation={transfer?.reallocation ?? null}
-      onReallocateBudget={(plan) => handleReallocate(plan, "transfer")}
-      onOpenCoolingOff={handleOpenCooling}
-      onDownloadReport={handleDownloadReport}
-      reportReady={Boolean(transfer?.reportText)}
-      guardianName={wallet.guardian.name}
-      nonCustodial={nonCustodial}
-      realBankDeeplink={directRealBankDeeplink}
-      payerBankName={payerInstitutionForDeeplink?.shortName ?? "Ngân hàng"}
-      onOpenRealHandoff={() => {
-        if (transfer?.payee) {
-          focusArea("tp-real-handoff");
-        } else {
-          focusArea("tp-payee-fields");
-          showToast({
-            type: "info",
-            title: "Chọn ngân hàng người nhận để chuyển tiền thật",
-            description: "Chọn tên ngân hàng & STK người nhận (rồi bấm quét lại) để mở App Ngân hàng điền sẵn lệnh chuyển.",
-          });
-        }
-      }}
-    />
+    <>
+      {transfer && !isAnalyzing && (geoDecision?.triggered || curfewDecision?.inCurfewWindow) && (
+        <TransferSecurityGate
+          key={transfer.id}
+          sessionId={transfer.id}
+          amountVnd={transfer.analysis.parsedAmount}
+          geoDecision={
+            geoDecision ?? {
+              triggered: false,
+              outsideSafeZone: false,
+              distanceMeters: null,
+              requireGuardianPin: false,
+              upliftToHighRisk: false,
+              reason: null,
+            }
+          }
+          curfewDecision={
+            curfewDecision ?? {
+              inCurfewWindow: false,
+              hourVn: 12,
+              delaySeconds: 0,
+              requireBiometric: false,
+              reason: null,
+            }
+          }
+          biometricVerified={transfer.biometricVerified}
+          guardianPinVerified={guardianPinVerifiedSessionId === transfer.id}
+          curfewTimerCompleted={curfewTimerCompletedSessionId === transfer.id}
+          onGuardianPinVerified={() => {
+            setGuardianPinVerifiedSessionId(transfer.id);
+            recordAudit("GUARDIAN", {
+              decision: "ALLOW_GEOFENCE_PIN",
+              amountBand: amountBand(transfer.analysis.parsedAmount),
+            });
+            showToast({
+              type: "success",
+              title: "Đã xác thực Mã PIN Người giám hộ",
+              description: "Đã mở khóa giao dịch ngoài Vùng an toàn.",
+            });
+          }}
+          onCurfewTimerCompleted={() => {
+            setCurfewTimerCompletedSessionId(transfer.id);
+          }}
+          onRequestBiometric={() => handleRequestTransferBiometric()}
+        />
+      )}
+      <AiShieldResultPanel
+        analysis={transfer?.analysis ?? null}
+        walletBalance={wallet.balance}
+        isAnalyzing={isAnalyzing}
+        transactionStatus={transfer?.status ?? "idle"}
+        biometricVerified={transfer?.biometricVerified ?? false}
+        onConfirmTransfer={() => handleConfirmTransfer()}
+        onRequestBiometric={handleRequestTransferBiometric}
+        onCancelTransaction={handleCancelTransfer}
+        trace={transfer?.trace ?? null}
+        effectiveCategory={transfer?.category}
+        requireBiometric={transfer?.requireBiometric}
+        policy={transfer?.policy ?? null}
+        budgets={wallet.budgets}
+        reallocation={transfer?.reallocation ?? null}
+        onReallocateBudget={(plan) => handleReallocate(plan, "transfer")}
+        onOpenCoolingOff={handleOpenCooling}
+        onDownloadReport={handleDownloadReport}
+        reportReady={Boolean(transfer?.reportText)}
+        guardianName={wallet.guardian.name}
+        nonCustodial={nonCustodial}
+        realBankDeeplink={directRealBankDeeplink}
+        payerBankName={payerInstitutionForDeeplink?.shortName ?? "Ngân hàng"}
+        onOpenRealHandoff={() => {
+          if (transfer?.payee) {
+            focusArea("tp-real-handoff");
+          } else {
+            focusArea("tp-payee-fields");
+            showToast({
+              type: "info",
+              title: "Chọn ngân hàng người nhận để chuyển tiền thật",
+              description: "Chọn tên ngân hàng & STK người nhận (rồi bấm quét lại) để mở App Ngân hàng điền sẵn lệnh chuyển.",
+            });
+          }
+        }}
+      />
+    </>
   );
 
   const handoffPanel = (
@@ -2452,8 +2627,8 @@ export default function TrustPayApp() {
             balance={wallet.balance}
             balanceHidden={hub.balanceHidden}
             onToggleBalance={handleToggleBalance}
-            accounts={hub.linkedAccounts}
-            defaultSourceId={hub.defaultSourceId}
+            accounts={displayedAccounts}
+            defaultSourceId={displayedDefaultSourceId}
             demoMode={prefs.demoMode}
             ownerDisplayName={ownerDisplayName}
             dailyOutflow={dailyOutflow}
@@ -2484,8 +2659,8 @@ export default function TrustPayApp() {
 
         {mobileTab === "transfer" && (
           <InterbankPanel
-            accounts={hub.linkedAccounts}
-            defaultSourceId={hub.defaultSourceId}
+            accounts={displayedAccounts}
+            defaultSourceId={displayedDefaultSourceId}
             balance={wallet.balance}
             balanceHidden={hub.balanceHidden}
             nonCustodial={nonCustodial}
@@ -2733,8 +2908,8 @@ export default function TrustPayApp() {
             balance={wallet.balance}
             balanceHidden={hub.balanceHidden}
             onToggleBalance={handleToggleBalance}
-            accounts={hub.linkedAccounts}
-            defaultSourceId={hub.defaultSourceId}
+            accounts={displayedAccounts}
+            defaultSourceId={displayedDefaultSourceId}
             dailyOutflow={dailyOutflow}
             monthlySpent={totalMonthlySpent}
             monthlyLimit={totalMonthlyLimit}
@@ -2828,8 +3003,8 @@ export default function TrustPayApp() {
               guardianHighlighted={highlightTarget === "tp-guardian-card"}
               balanceHidden={hub.balanceHidden}
               onToggleBalance={handleToggleBalance}
-              linkedAccounts={hub.linkedAccounts}
-              defaultSourceId={hub.defaultSourceId}
+              linkedAccounts={displayedAccounts}
+              defaultSourceId={displayedDefaultSourceId}
               demoMode={prefs.demoMode}
               onStartTransfer={() => {
                 setActiveAgent("transfer");

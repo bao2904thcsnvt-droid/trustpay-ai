@@ -24,7 +24,7 @@ const nextConfig: NextConfig = {
           },
           {
             key: "Permissions-Policy",
-            value: "camera=(self), microphone=(), geolocation=(), payment=(self)",
+            value: "camera=(self), geolocation=(self), microphone=(), payment=(self)",
           },
           {
             key: "Cross-Origin-Opener-Policy",

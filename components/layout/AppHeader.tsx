@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import {
+  Activity,
   AlertTriangle,
   BookOpen,
   CheckCircle2,
@@ -279,9 +280,19 @@ export default function AppHeader({
           </nav>
         )}
 
-        {/* Phải: Easy/Pro + nhóm nút (laptop) + Menu Burger / menu phụ */}
+        {/* Phải: Easy/Pro + SOC Live + nhóm nút (laptop) + Menu Burger / menu phụ */}
         <div className="ml-auto flex items-center gap-2">
           {onModeChange && <ModeToggle mode={uiMode} onChange={onModeChange} />}
+
+          <Link
+            href="/soc"
+            title="Trung tâm Giám sát An ninh Thanh toán Thời gian thực (SOC Live)"
+            className="inline-flex min-h-10 shrink-0 items-center gap-1.5 rounded-xl border border-emerald-500/40 bg-[#090D16] px-3 py-2 text-xs font-extrabold text-[#F8FAFC] shadow-xs transition-all hover:border-emerald-400 hover:brightness-110"
+          >
+            <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-400" />
+            <Activity className="h-3.5 w-3.5 text-sky-400" />
+            <span className="whitespace-nowrap">SOC Live</span>
+          </Link>
 
           <div className="hidden items-center gap-2 lg:flex">
             {/* Từ 1536px mới đủ chỗ cho cả nhóm nút; nhỏ hơn thì gom vào menu ⋯ (không tràn màn hình). */}
@@ -449,6 +460,10 @@ export default function AppHeader({
                       <span className="min-w-0 flex-1">{t.header.welcome}</span>
                     </button>
                   )}
+                  <Link href="/soc" onClick={() => setMenuOpen(false)} className={menuItem}>
+                    <Activity className="h-4 w-4 shrink-0 text-emerald-600" />
+                    <span className="min-w-0 flex-1 font-bold">Trung tâm Giám sát SOC Live (/soc)</span>
+                  </Link>
                   <Link href="/privacy" onClick={() => setMenuOpen(false)} className={menuItem}>
                     <FileCheck2 className="h-4 w-4 shrink-0 text-[#a50064]" />
                     <span className="min-w-0 flex-1">Chính sách dữ liệu (NĐ 13/2023)</span>

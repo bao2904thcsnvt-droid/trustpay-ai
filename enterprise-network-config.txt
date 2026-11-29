@@ -1,0 +1,519 @@
+! ==============================================================================
+! TRUSTPAY.VN — ENTERPRISE NETWORK CONFIGURATION (HIGH AVAILABILITY & ZERO-TRUST)
+! ==============================================================================
+! Kiến trúc  : Dual-Router HSRP v2 (Active/Standby < 3s) + Zero-Trust DMZ
+! Tương thích: Cisco Packet Tracer (8.x), GNS3, Cisco IOS 15.x / IOS-XE
+!
+! Quy hoạch VLAN & Virtual Gateway (HSRP VIP):
+!   - VLAN 10 (KINH_DOANH)   : 192.168.10.0/24 | VIP .10.1 | R1 .10.2 | R2 .10.3
+!   - VLAN 20 (KY_THUAT)     : 192.168.20.0/24 | VIP .20.1 | R1 .20.2 | R2 .20.3
+!   - VLAN 50 (DMZ_PUBLIC)   : 192.168.50.0/24 | VIP .50.1 | R1 .50.2 | R2 .50.3
+!   - VLAN 99 (CORE_INTERNAL): 192.168.99.0/24 | VIP .99.1 | R1 .99.2 | R2 .99.3
+!   - WAN Primary (R1 <-> ISP): 203.113.10.0/30 (ISP .10.1 | R1 .10.2)
+!   - WAN Backup  (R2 <-> ISP): 203.113.10.4/30 (ISP .10.5 | R2 .10.6)
+!
+! Danh sách Server tĩnh:
+!   - DHCP Server   (VLAN 99): 192.168.99.10 (SW-CORE Fa0/21)
+!   - DNS Server    (VLAN 99): 192.168.99.20 (SW-CORE Fa0/22)
+!   - Syslog Server (VLAN 99): 192.168.99.50 (SW-CORE Fa0/23)
+!   - Web Server    (VLAN 50): 192.168.50.30 (SW-CORE Fa0/17)
+!   - Mail Server   (VLAN 50): 192.168.50.40 (SW-CORE Fa0/18)
+! ==============================================================================
+
+
+! ##############################################################################
+! PHẦN 1: CẤU HÌNH SWITCH LÕI & TRUY CẬP (SW-CORE — Cisco 2960 / 3560)
+! ##############################################################################
+enable
+configure terminal
+hostname SW-CORE
+no ip domain-lookup
+service timestamps log datetime msec
+
+! 1. Tạo đầy đủ 4 VLAN doanh nghiệp
+vlan 10
+ name KINH_DOANH
+vlan 20
+ name KY_THUAT
+vlan 50
+ name DMZ_PUBLIC
+vlan 99
+ name CORE_INTERNAL
+exit
+
+! 2. Bật DHCP Snooping toàn cục (chặn giả mạo Rogue DHCP Server trong phòng ban)
+! Lưu ý: tắt Option 82 để tương thích hoàn toàn với DHCP Relay trên Router & Packet Tracer
+ip dhcp snooping
+ip dhcp snooping vlan 10,20
+no ip dhcp snooping information option
+
+! 3. Cổng Access VLAN 10 (KINH_DOANH: Fa0/1 - Fa0/8)
+!    Bật Switch Port Security (tối đa 1 MAC, violation shutdown, học MAC sticky)
+interface range FastEthernet0/1 - 8
+ description ACCESS_VLAN10_KINH_DOANH
+ switchport mode access
+ switchport access vlan 10
+ switchport port-security
+ switchport port-security maximum 1
+ switchport port-security violation shutdown
+ switchport port-security mac-address sticky
+ ip dhcp snooping limit rate 15
+ spanning-tree portfast
+ spanning-tree bpduguard enable
+ no shutdown
+exit
+
+! 4. Cổng Access VLAN 20 (KY_THUAT: Fa0/9 - Fa0/16)
+interface range FastEthernet0/9 - 16
+ description ACCESS_VLAN20_KY_THUAT
+ switchport mode access
+ switchport access vlan 20
+ switchport port-security
+ switchport port-security maximum 1
+ switchport port-security violation shutdown
+ switchport port-security mac-address sticky
+ ip dhcp snooping limit rate 15
+ spanning-tree portfast
+ spanning-tree bpduguard enable
+ no shutdown
+exit
+
+! 5. Cổng Access VLAN 50 (DMZ_PUBLIC: Fa0/17 Web, Fa0/18 Mail, Fa0/19-20 dự phòng DMZ)
+interface range FastEthernet0/17 - 20
+ description ACCESS_VLAN50_DMZ_PUBLIC
+ switchport mode access
+ switchport access vlan 50
+ switchport port-security
+ switchport port-security maximum 1
+ switchport port-security violation shutdown
+ switchport port-security mac-address sticky
+ spanning-tree portfast
+ spanning-tree bpduguard enable
+ no shutdown
+exit
+
+! 6. Cổng Access VLAN 99 (CORE_INTERNAL: Fa0/21 DHCP, Fa0/22 DNS, Fa0/23 Syslog, Fa0/24 dự phòng)
+interface range FastEthernet0/21 - 24
+ description ACCESS_VLAN99_CORE_INTERNAL
+ switchport mode access
+ switchport access vlan 99
+ spanning-tree portfast
+ spanning-tree bpduguard enable
+ no shutdown
+exit
+
+! Đánh dấu cổng nối tới DHCP Server thật là TRUSTED
+interface FastEthernet0/21
+ description CORE_DHCP_SERVER_192.168.99.10
+ ip dhcp snooping trust
+exit
+
+! 7. Hai cổng Trunking dự phòng song song lên R1-ACTIVE (Gig0/1) & R2-STANDBY (Gig0/2)
+!    Đánh dấu DHCP Snooping TRUST để cho phép gói DHCP Offer từ Router Relay đi qua
+interface GigabitEthernet0/1
+ description TRUNK_TO_R1_ACTIVE_GIG0_0
+ ! (Nếu dùng Switch Layer 3 Cisco 3560/3650 thì bỏ chú thích dòng dưới:)
+ ! switchport trunk encapsulation dot1q
+ switchport mode trunk
+ switchport trunk allowed vlan 10,20,50,99
+ switchport nonegotiate
+ ip dhcp snooping trust
+ no shutdown
+exit
+
+interface GigabitEthernet0/2
+ description TRUNK_TO_R2_STANDBY_GIG0_0
+ ! (Nếu dùng Switch Layer 3 Cisco 3560/3650 thì bỏ chú thích dòng dưới:)
+ ! switchport trunk encapsulation dot1q
+ switchport mode trunk
+ switchport trunk allowed vlan 10,20,50,99
+ switchport nonegotiate
+ ip dhcp snooping trust
+ no shutdown
+exit
+
+! 8. IP quản trị Switch (SVI VLAN 99) + Đẩy log sự kiện Port Security/Snooping về Syslog
+interface Vlan99
+ description SW_CORE_MANAGEMENT
+ ip address 192.168.99.4 255.255.255.0
+ no shutdown
+exit
+ip default-gateway 192.168.99.1
+logging host 192.168.99.50
+logging trap informational
+
+end
+write memory
+
+
+! ##############################################################################
+! PHẦN 2: CẤU HÌNH ROUTER CHÍNH (R1-ACTIVE — Cisco 2911 / 4331)
+! ##############################################################################
+enable
+configure terminal
+hostname R1-ACTIVE
+no ip domain-lookup
+service timestamps log datetime msec
+
+! 1. Bật cổng Trunk vật lý nối xuống SW-CORE Gig0/1
+interface GigabitEthernet0/0
+ description TRUNK_TO_SW_CORE_GIG0_1
+ no ip address
+ no shutdown
+exit
+
+! 2. Sub-interface VLAN 10 (KINH_DOANH) — HSRP Active + DHCP Relay
+interface GigabitEthernet0/0.10
+ description VLAN10_KINH_DOANH_ACTIVE
+ encapsulation dot1Q 10
+ ip address 192.168.10.2 255.255.255.0
+ ip helper-address 192.168.99.10
+ ip nat inside
+ standby version 2
+ standby 10 ip 192.168.10.1
+ standby 10 timers 1 3
+ standby 10 priority 150
+ standby 10 preempt
+ standby 10 track GigabitEthernet0/1 60
+exit
+
+! 3. Sub-interface VLAN 20 (KY_THUAT) — HSRP Active + DHCP Relay
+interface GigabitEthernet0/0.20
+ description VLAN20_KY_THUAT_ACTIVE
+ encapsulation dot1Q 20
+ ip address 192.168.20.2 255.255.255.0
+ ip helper-address 192.168.99.10
+ ip nat inside
+ standby version 2
+ standby 20 ip 192.168.20.1
+ standby 20 timers 1 3
+ standby 20 priority 150
+ standby 20 preempt
+ standby 20 track GigabitEthernet0/1 60
+exit
+
+! 4. Sub-interface VLAN 50 (DMZ_PUBLIC) — HSRP Active + Zero-Trust ACL (gắn ở bước 8)
+interface GigabitEthernet0/0.50
+ description VLAN50_DMZ_PUBLIC_ACTIVE
+ encapsulation dot1Q 50
+ ip address 192.168.50.2 255.255.255.0
+ ip nat inside
+ standby version 2
+ standby 50 ip 192.168.50.1
+ standby 50 timers 1 3
+ standby 50 priority 150
+ standby 50 preempt
+ standby 50 track GigabitEthernet0/1 60
+exit
+
+! 5. Sub-interface VLAN 99 (CORE_INTERNAL) — HSRP Active
+interface GigabitEthernet0/0.99
+ description VLAN99_CORE_INTERNAL_ACTIVE
+ encapsulation dot1Q 99
+ ip address 192.168.99.2 255.255.255.0
+ ip nat inside
+ standby version 2
+ standby 99 ip 192.168.99.1
+ standby 99 timers 1 3
+ standby 99 priority 150
+ standby 99 preempt
+ standby 99 track GigabitEthernet0/1 60
+exit
+
+! 6. Cổng WAN chính nối ra ISP + Default Route + NAT Overload (PAT)
+interface GigabitEthernet0/1
+ description WAN_PRIMARY_TO_ISP
+ ip address 203.113.10.2 255.255.255.252
+ ip nat outside
+ no shutdown
+exit
+ip route 0.0.0.0 0.0.0.0 203.113.10.1
+
+ip access-list standard NAT_INTERNAL_LAN
+ permit 192.168.10.0 0.0.0.255
+ permit 192.168.20.0 0.0.0.255
+ permit 192.168.50.0 0.0.0.255
+ permit 192.168.99.0 0.0.0.255
+exit
+ip nat inside source list NAT_INTERNAL_LAN interface GigabitEthernet0/1 overload
+
+! Static Port Forwarding cho Internet truy cập Web/Mail trong DMZ qua IP WAN của R1
+ip nat inside source static tcp 192.168.50.30 80  203.113.10.2 80  extendable
+ip nat inside source static tcp 192.168.50.30 443 203.113.10.2 443 extendable
+ip nat inside source static tcp 192.168.50.40 25  203.113.10.2 25  extendable
+
+! 7. Bảo mật Zero-Trust ACL #1: CHẶN TUYỆT ĐỐI DMZ khởi tạo kết nối ngược vào VLAN 10, 20, 99
+!    Áp dụng chiều IN trên Gig0/0.50 (lưu lượng đi TỪ DMZ ra khỏi VLAN 50)
+ip access-list extended DMZ_TO_INTERNAL_ZERO_TRUST
+ ! Giữ HSRP v2 Hello (UDP 1985) giữa R1 & R2 không bị chặn (chống Split-Brain)
+ permit udp 192.168.50.0 0.0.0.255 any eq 1985
+ ! Chỉ cho phép gói tin PHẢN HỒI (established) từ các dịch vụ Web/Mail đã được bên ngoài/nội bộ gọi tới
+ permit tcp host 192.168.50.30 eq 80  any established
+ permit tcp host 192.168.50.30 eq 443 any established
+ permit tcp host 192.168.50.40 eq 25  any established
+ permit tcp host 192.168.50.40 eq 110 any established
+ permit tcp host 192.168.50.40 eq 143 any established
+ permit tcp host 192.168.50.40 eq 587 any established
+ permit tcp host 192.168.50.40 eq 993 any established
+ permit tcp host 192.168.50.40 eq 995 any established
+ ! CHẶN TUYỆT ĐỐI mọi kết nối mới khởi tạo từ DMZ vào toàn bộ vùng nội bộ (kèm ghi log Syslog)
+ deny ip 192.168.50.0 0.0.0.255 192.168.10.0 0.0.0.255 log
+ deny ip 192.168.50.0 0.0.0.255 192.168.20.0 0.0.0.255 log
+ deny ip 192.168.50.0 0.0.0.255 192.168.99.0 0.0.0.255 log
+ ! Cho phép DMZ đi ra Internet (vd. cập nhật vá lỗi OS) sau khi đã chặn toàn bộ mạng nội bộ
+ permit ip 192.168.50.0 0.0.0.255 any
+exit
+
+! 8. Bảo mật Zero-Trust ACL #2: Chỉ cho phép Web (80/443) & Mail (25/110/143/587/993/995) ĐI VÀO DMZ
+!    Áp dụng chiều OUT trên Gig0/0.50
+ip access-list extended ALLOW_TO_DMZ
+ ! Cho phép Internet & VLAN nội bộ truy cập Web Server (192.168.50.30)
+ permit tcp any host 192.168.50.30 eq 80
+ permit tcp any host 192.168.50.30 eq 443
+ ! Cho phép Internet & VLAN nội bộ truy cập Mail Server (192.168.50.40)
+ permit tcp any host 192.168.50.40 eq 25
+ permit tcp any host 192.168.50.40 eq 110
+ permit tcp any host 192.168.50.40 eq 143
+ permit tcp any host 192.168.50.40 eq 587
+ permit tcp any host 192.168.50.40 eq 993
+ permit tcp any host 192.168.50.40 eq 995
+ ! Cho phép gói hồi đáp từ Internet về DMZ (nếu DMZ cập nhật hệ thống)
+ permit tcp any 192.168.50.0 0.0.0.255 established
+ ! Chặn Ping / SSH / Telnet từ các vùng khác vào DMZ (ghi log)
+ deny icmp any 192.168.50.0 0.0.0.255 log
+ deny tcp any 192.168.50.0 0.0.0.255 eq 22 log
+ deny tcp any 192.168.50.0 0.0.0.255 eq 23 log
+ deny ip any 192.168.50.0 0.0.0.255 log
+exit
+
+! 9. Bảo mật Zero-Trust ACL #3: Bảo vệ CORE_INTERNAL (VLAN 99) — chỉ mở DHCP/DNS/Syslog
+!    Áp dụng chiều OUT trên Gig0/0.99
+ip access-list extended PROTECT_CORE_VLAN99
+ ! Chặn tường minh Ping, SSH, Telnet từ phòng ban vào Core Server
+ deny icmp 192.168.10.0 0.0.0.255 192.168.99.0 0.0.0.255 log
+ deny icmp 192.168.20.0 0.0.0.255 192.168.99.0 0.0.0.255 log
+ deny tcp 192.168.10.0 0.0.0.255 192.168.99.0 0.0.0.255 eq 22 log
+ deny tcp 192.168.20.0 0.0.0.255 192.168.99.0 0.0.0.255 eq 22 log
+ deny tcp 192.168.10.0 0.0.0.255 192.168.99.0 0.0.0.255 eq 23 log
+ deny tcp 192.168.20.0 0.0.0.255 192.168.99.0 0.0.0.255 eq 23 log
+ ! Mở DHCP Unicast Renew (UDP 67) tới DHCP Server 192.168.99.10
+ permit udp 192.168.10.0 0.0.0.255 host 192.168.99.10 eq 67
+ permit udp 192.168.20.0 0.0.0.255 host 192.168.99.10 eq 67
+ ! Mở DNS (UDP/TCP 53) từ VLAN 10 & 20 tới DNS Server 192.168.99.20
+ permit udp 192.168.10.0 0.0.0.255 host 192.168.99.20 eq 53
+ permit tcp 192.168.10.0 0.0.0.255 host 192.168.99.20 eq 53
+ permit udp 192.168.20.0 0.0.0.255 host 192.168.99.20 eq 53
+ permit tcp 192.168.20.0 0.0.0.255 host 192.168.99.20 eq 53
+ ! Mở Syslog (UDP 514) cho thiết bị quản trị gửi log về 192.168.99.50
+ permit udp any host 192.168.99.50 eq 514
+ ! Cho phép phản hồi từ Internet về DNS Server & các Core Server
+ permit udp any eq 53 host 192.168.99.20
+ permit tcp any 192.168.99.0 0.0.0.255 established
+ deny ip any 192.168.99.0 0.0.0.255 log
+exit
+
+! Gắn các ACL lên đúng giao diện
+interface GigabitEthernet0/0.50
+ ip access-group DMZ_TO_INTERNAL_ZERO_TRUST in
+ ip access-group ALLOW_TO_DMZ out
+exit
+interface GigabitEthernet0/0.99
+ ip access-group PROTECT_CORE_VLAN99 out
+exit
+
+! 10. Đẩy toàn bộ log HSRP failover & ACL violation về Syslog Server 192.168.99.50
+logging source-interface GigabitEthernet0/0.99
+logging host 192.168.99.50
+logging trap informational
+
+end
+write memory
+
+
+! ##############################################################################
+! PHẦN 3: CẤU HÌNH ROUTER DỰ PHÒNG NÓNG (R2-STANDBY — Cisco 2911 / 4331)
+! ##############################################################################
+enable
+configure terminal
+hostname R2-STANDBY
+no ip domain-lookup
+service timestamps log datetime msec
+
+! 1. Bật cổng Trunk vật lý nối xuống SW-CORE Gig0/2
+interface GigabitEthernet0/0
+ description TRUNK_TO_SW_CORE_GIG0_2
+ no ip address
+ no shutdown
+exit
+
+! 2. Sub-interface VLAN 10 (HSRP Standby — Priority 100 + Preempt để tự chiếm quyền khi R1 tụt xuống 90)
+interface GigabitEthernet0/0.10
+ description VLAN10_KINH_DOANH_STANDBY
+ encapsulation dot1Q 10
+ ip address 192.168.10.3 255.255.255.0
+ ip helper-address 192.168.99.10
+ ip nat inside
+ standby version 2
+ standby 10 ip 192.168.10.1
+ standby 10 timers 1 3
+ standby 10 priority 100
+ standby 10 preempt
+exit
+
+! 3. Sub-interface VLAN 20 (HSRP Standby)
+interface GigabitEthernet0/0.20
+ description VLAN20_KY_THUAT_STANDBY
+ encapsulation dot1Q 20
+ ip address 192.168.20.3 255.255.255.0
+ ip helper-address 192.168.99.10
+ ip nat inside
+ standby version 2
+ standby 20 ip 192.168.20.1
+ standby 20 timers 1 3
+ standby 20 priority 100
+ standby 20 preempt
+exit
+
+! 4. Sub-interface VLAN 50 (DMZ_PUBLIC — HSRP Standby)
+interface GigabitEthernet0/0.50
+ description VLAN50_DMZ_PUBLIC_STANDBY
+ encapsulation dot1Q 50
+ ip address 192.168.50.3 255.255.255.0
+ ip nat inside
+ standby version 2
+ standby 50 ip 192.168.50.1
+ standby 50 timers 1 3
+ standby 50 priority 100
+ standby 50 preempt
+exit
+
+! 5. Sub-interface VLAN 99 (CORE_INTERNAL — HSRP Standby)
+interface GigabitEthernet0/0.99
+ description VLAN99_CORE_INTERNAL_STANDBY
+ encapsulation dot1Q 99
+ ip address 192.168.99.3 255.255.255.0
+ ip nat inside
+ standby version 2
+ standby 99 ip 192.168.99.1
+ standby 99 timers 1 3
+ standby 99 priority 100
+ standby 99 preempt
+exit
+
+! 6. Cổng WAN dự phòng nối ra ISP (dùng nhánh /30 thứ hai tránh trùng IP WAN với R1)
+interface GigabitEthernet0/1
+ description WAN_BACKUP_TO_ISP
+ ip address 203.113.10.6 255.255.255.252
+ ip nat outside
+ no shutdown
+exit
+ip route 0.0.0.0 0.0.0.0 203.113.10.5
+
+ip access-list standard NAT_INTERNAL_LAN
+ permit 192.168.10.0 0.0.0.255
+ permit 192.168.20.0 0.0.0.255
+ permit 192.168.50.0 0.0.0.255
+ permit 192.168.99.0 0.0.0.255
+exit
+ip nat inside source list NAT_INTERNAL_LAN interface GigabitEthernet0/1 overload
+
+ip nat inside source static tcp 192.168.50.30 80  203.113.10.6 80  extendable
+ip nat inside source static tcp 192.168.50.30 443 203.113.10.6 443 extendable
+ip nat inside source static tcp 192.168.50.40 25  203.113.10.6 25  extendable
+
+! 7. Đồng bộ chính sách Zero-Trust ACL giống hệt R1-ACTIVE (bảo vệ không gián đoạn khi Failover!)
+ip access-list extended DMZ_TO_INTERNAL_ZERO_TRUST
+ permit udp 192.168.50.0 0.0.0.255 any eq 1985
+ permit tcp host 192.168.50.30 eq 80  any established
+ permit tcp host 192.168.50.30 eq 443 any established
+ permit tcp host 192.168.50.40 eq 25  any established
+ permit tcp host 192.168.50.40 eq 110 any established
+ permit tcp host 192.168.50.40 eq 143 any established
+ permit tcp host 192.168.50.40 eq 587 any established
+ permit tcp host 192.168.50.40 eq 993 any established
+ permit tcp host 192.168.50.40 eq 995 any established
+ deny ip 192.168.50.0 0.0.0.255 192.168.10.0 0.0.0.255 log
+ deny ip 192.168.50.0 0.0.0.255 192.168.20.0 0.0.0.255 log
+ deny ip 192.168.50.0 0.0.0.255 192.168.99.0 0.0.0.255 log
+ permit ip 192.168.50.0 0.0.0.255 any
+exit
+
+ip access-list extended ALLOW_TO_DMZ
+ permit tcp any host 192.168.50.30 eq 80
+ permit tcp any host 192.168.50.30 eq 443
+ permit tcp any host 192.168.50.40 eq 25
+ permit tcp any host 192.168.50.40 eq 110
+ permit tcp any host 192.168.50.40 eq 143
+ permit tcp any host 192.168.50.40 eq 587
+ permit tcp any host 192.168.50.40 eq 993
+ permit tcp any host 192.168.50.40 eq 995
+ permit tcp any 192.168.50.0 0.0.0.255 established
+ deny icmp any 192.168.50.0 0.0.0.255 log
+ deny tcp any 192.168.50.0 0.0.0.255 eq 22 log
+ deny tcp any 192.168.50.0 0.0.0.255 eq 23 log
+ deny ip any 192.168.50.0 0.0.0.255 log
+exit
+
+ip access-list extended PROTECT_CORE_VLAN99
+ deny icmp 192.168.10.0 0.0.0.255 192.168.99.0 0.0.0.255 log
+ deny icmp 192.168.20.0 0.0.0.255 192.168.99.0 0.0.0.255 log
+ deny tcp 192.168.10.0 0.0.0.255 192.168.99.0 0.0.0.255 eq 22 log
+ deny tcp 192.168.20.0 0.0.0.255 192.168.99.0 0.0.0.255 eq 22 log
+ deny tcp 192.168.10.0 0.0.0.255 192.168.99.0 0.0.0.255 eq 23 log
+ deny tcp 192.168.20.0 0.0.0.255 192.168.99.0 0.0.0.255 eq 23 log
+ permit udp 192.168.10.0 0.0.0.255 host 192.168.99.10 eq 67
+ permit udp 192.168.20.0 0.0.0.255 host 192.168.99.10 eq 67
+ permit udp 192.168.10.0 0.0.0.255 host 192.168.99.20 eq 53
+ permit tcp 192.168.10.0 0.0.0.255 host 192.168.99.20 eq 53
+ permit udp 192.168.20.0 0.0.0.255 host 192.168.99.20 eq 53
+ permit tcp 192.168.20.0 0.0.0.255 host 192.168.99.20 eq 53
+ permit udp any host 192.168.99.50 eq 514
+ permit udp any eq 53 host 192.168.99.20
+ permit tcp any 192.168.99.0 0.0.0.255 established
+ deny ip any 192.168.99.0 0.0.0.255 log
+exit
+
+interface GigabitEthernet0/0.50
+ ip access-group DMZ_TO_INTERNAL_ZERO_TRUST in
+ ip access-group ALLOW_TO_DMZ out
+exit
+interface GigabitEthernet0/0.99
+ ip access-group PROTECT_CORE_VLAN99 out
+exit
+
+logging source-interface GigabitEthernet0/0.99
+logging host 192.168.99.50
+logging trap informational
+
+end
+write memory
+
+
+! ##############################################################################
+! PHẦN 4: ROUTER MÔ PHỎNG ISP (ISP-EDGE — DÙNG CHO PACKET TRACER / GNS3 LAB)
+! ##############################################################################
+enable
+configure terminal
+hostname ISP-EDGE
+no ip domain-lookup
+
+interface GigabitEthernet0/0
+ description TO_R1_ACTIVE_WAN
+ ip address 203.113.10.1 255.255.255.252
+ no shutdown
+exit
+
+interface GigabitEthernet0/1
+ description TO_R2_STANDBY_WAN
+ ip address 203.113.10.5 255.255.255.252
+ no shutdown
+exit
+
+! Loopback giả lập máy chủ Internet (vd. 8.8.8.8) để kiểm thử Ping + NAT Overload
+interface Loopback0
+ description SIMULATED_INTERNET_8_8_8_8
+ ip address 8.8.8.8 255.255.255.255
+exit
+
+end
+write memory

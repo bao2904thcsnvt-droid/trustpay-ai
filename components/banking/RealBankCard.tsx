@@ -42,6 +42,7 @@ import {
 } from "@/lib/hub/hub-store";
 import type { BankSyncEvent, BankSyncGetResponse } from "@/lib/banking/bank-sync";
 import { amountBand, appendAudit } from "@/lib/audit-chain";
+import { appendSocEvent } from "@/lib/security/soc-store";
 import { useHasMounted } from "@/lib/hooks/use-has-mounted";
 import { createClientId } from "@/lib/wallet/ledger";
 import { parseMoneyInput } from "@/lib/wallet/format";
@@ -168,6 +169,14 @@ export default function RealBankCard({
         },
         ev.timestamp,
       );
+      appendSocEvent({
+        timestamp: ev.timestamp,
+        kind: "BANK_WEBHOOK",
+        severity: "INFO",
+        title: `Webhook ${ev.provider === "casso" ? "Casso" : "SePay"}: ${ev.deltaAmount >= 0 ? "+" : "−"}${Math.abs(ev.deltaAmount).toLocaleString("vi-VN")}đ (${ev.bankCode})`,
+        detail: `STK ••••${ev.accountNumber.slice(-4)} · Nội dung: ${ev.description || "Biến động số dư thật"} · Mã GD: ${ev.txId}`,
+        amountVnd: Math.abs(ev.deltaAmount),
+      });
     }
   }, []);
 

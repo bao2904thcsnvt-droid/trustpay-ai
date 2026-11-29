@@ -3,6 +3,13 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Fingerprint, KeyRound, Loader2, ShieldCheck } from "lucide-react";
 import { useHubState, verifyAppPin } from "@/lib/hub/hub-store";
+import { appendAudit } from "@/lib/audit-chain";
+import {
+  setDuressActive,
+  triggerDuressSosSilent,
+  useSocState,
+  verifyDuressPin,
+} from "@/lib/security/soc-store";
 import {
   appLockSession,
   isPlatformAuthenticatorAvailable,
@@ -23,6 +30,7 @@ export interface AppLockModalProps {
 export default function AppLockModal({ purpose, onUnlocked, onCancel }: AppLockModalProps) {
   const { t } = useI18n();
   const hub = useHubState();
+  const soc = useSocState();
   const [pin, setPin] = useState("");
   const [attempts, setAttempts] = useState(0);
   const [lockedUntil, setLockedUntil] = useState<number | null>(null);
@@ -77,6 +85,7 @@ export default function AppLockModal({ purpose, onUnlocked, onCancel }: AppLockM
     const result = await verifyDevicePasskey(passkeyId);
     setVerifying(false);
     if (result.ok) {
+      setDuressActive(false);
       unlock();
     } else if (result.reason !== "CANCELLED") {
       setError(t.lock.biometricFailed);
@@ -95,8 +104,22 @@ export default function AppLockModal({ purpose, onUnlocked, onCancel }: AppLockM
   const handlePin = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (lockedUntil !== null) return;
+    // 1. Mã PIN Thật → mở toàn bộ tài khoản ngân hàng liên kết thật (tắt chế độ Ví mồi nếu đang bật).
     if (verifyAppPin(hub, pin)) {
       setPin("");
+      setDuressActive(false);
+      unlock();
+      return;
+    }
+    // 2. Mã PIN Khẩn Cấp (Duress PIN) → mở mượt vào Ví mồi 350.000đ, KHÔNG lộ cảnh báo, âm thầm bắn SOS + GPS sang /soc.
+    if (verifyDuressPin(soc, pin)) {
+      setPin("");
+      void triggerDuressSosSilent();
+      void appendAudit(
+        "GUARDIAN",
+        { decision: "DURESS_SOS_VAULT", mode: "DECOY_350K" },
+        new Date().toISOString(),
+      );
       unlock();
       return;
     }

@@ -17,6 +17,23 @@ import { POST as bankSyncPost, GET as bankSyncGet } from "../app/api/bank/sync/r
 import { POST as analyzePost } from "../app/api/analyze/route";
 import { GET as healthGet } from "../app/api/health/route";
 import { checkRateLimit, resetRateLimiter } from "../lib/security/rate-limit";
+import {
+  computeDistanceMeters,
+  createDecoyLinkedAccount,
+  CURFEW_DELAY_SECONDS,
+  DECOY_VAULT_BALANCE_VND,
+  DEFAULT_GUARDIAN_PIN,
+  evaluateCurfewTimeLock,
+  evaluateGeoFence,
+  hashSecurityPin,
+  SAFE_ZONE_RADIUS_METERS,
+  setDuressActive,
+  setDuressPin,
+  socStore,
+  triggerDuressSosSilent,
+  verifyDuressPin,
+  verifyGuardianPin,
+} from "../lib/security/soc-store";
 import { createRealWalletState } from "../lib/wallet/defaults";
 import { sanitizeRealWalletState } from "../lib/wallet/wallet-schema";
 import { bankSyncTransactionId, recordBankSyncTransaction } from "../lib/wallet/wallet-reducers";
@@ -661,6 +678,69 @@ async function main() {
     c.ok(!r3.allowed, "Chặn vượt hạn mức (allowed=false)");
     c.ge(r3.retryAfterSec, 1, "Trả kèm Retry-After >= 1 giây");
     resetRateLimiter();
+  });
+
+  // E2E-11: Két sắt mồi (Duress PIN), Khóa vị trí Geo-Fencing (500m) & Giờ giới nghiêm (00:00–05:00) + SOC Stream
+  await runCase("E2E-11", "Duress PIN (Ví mồi 350.000đ + SOS), Geo-Fencing (500m >= 3tr) & Giờ giới nghiêm (00:00–05:00)", async (c) => {
+    socStore.reset();
+    const realSalt = "trustpay-ai-demo";
+    const realPinHash = hashSecurityPin("123456", realSalt);
+
+    // 1. Két sắt mồi (Duress PIN)
+    c.ok(!setDuressPin("123456", realSalt, realPinHash), "Từ chối đặt Duress PIN trùng với Mã PIN Thật");
+    c.ok(setDuressPin("999999", realSalt, realPinHash), "Đặt Mã PIN Khẩn cấp (999999) thành công");
+    c.ok(verifyDuressPin(socStore.getSnapshot(), "999999"), "Xác thực đúng Mã PIN Khẩn cấp 999999");
+    c.ok(!verifyDuressPin(socStore.getSnapshot(), "123456"), "Mã PIN Thật không kích hoạt nhầm Duress PIN");
+
+    const sosEvent = await triggerDuressSosSilent();
+    c.ok(socStore.getSnapshot().duressActive, "Kích hoạt ngầm trạng thái Ví mồi (duressActive=true)");
+    c.eq(sosEvent.kind, "DURESS_SOS", "Bắn sự kiện DURESS_SOS sang luồng Live SOC (/soc)");
+    c.eq(sosEvent.severity, "CRITICAL", "Xếp mức CRITICAL khẩn cấp trên SOC");
+
+    const decoyAcc = createDecoyLinkedAccount("NGUYEN HUYNH GIA BAO");
+    c.eq(decoyAcc.referenceBalance, DECOY_VAULT_BALANCE_VND, "Ví mồi hiển thị đúng số dư nhỏ 350.000đ");
+    setDuressActive(false);
+    c.ok(!socStore.getSnapshot().duressActive, "Khôi phục về tài khoản ngân hàng thật khi tắt Duress mode");
+
+    // 2. Geo-Fencing (Vùng an toàn bán kính 500m, ngưỡng >= 3.000.000đ)
+    const homeZone = {
+      enabled: true,
+      label: "Nhà riêng Quận 1",
+      lat: 10.776889,
+      lng: 106.700806,
+      radiusMeters: SAFE_ZONE_RADIUS_METERS,
+      updatedAt: "2026-11-29T02:00:00.000Z",
+    };
+    const nearGps = { lat: 10.7775, lng: 106.7012 }; // ~80m (< 500m)
+    const farGps = { lat: 10.7985, lng: 106.7158 }; // ~2.900m (> 500m)
+
+    c.ok(computeDistanceMeters(homeZone, nearGps) < 500, "Khoảng cách Haversine trong vùng < 500m");
+    c.ge(computeDistanceMeters(homeZone, farGps), 2_000, "Khoảng cách Haversine ngoài vùng >= 2.000m");
+
+    const insideCheck = evaluateGeoFence({ amountVnd: 5_000_000, safeZone: homeZone, currentGps: nearGps });
+    c.ok(!insideCheck.triggered, "Giao dịch 5.000.000đ TRONG bán kính 500m không bị chặn Geo-Fence");
+
+    const smallOutside = evaluateGeoFence({ amountVnd: 500_000, safeZone: homeZone, currentGps: farGps });
+    c.ok(!smallOutside.triggered, "Giao dịch nhỏ 500.000đ (< 3tr) ngoài vùng không bị khóa cứng");
+
+    const highOutside = evaluateGeoFence({ amountVnd: 3_500_000, safeZone: homeZone, currentGps: farGps });
+    c.ok(highOutside.triggered, "Giao dịch 3.500.000đ (>= 3tr) ngoài bán kính 500m kích hoạt khóa Geo-Fence");
+    c.ok(highOutside.upliftToHighRisk, "Tự động nâng mức rủi ro lên CAO");
+    c.ok(highOutside.requireGuardianPin, "Bắt buộc xác thực Mã PIN Người giám hộ");
+    c.ok(verifyGuardianPin(socStore.getSnapshot(), DEFAULT_GUARDIAN_PIN), "Xác thực đúng Mã PIN Người giám hộ");
+
+    // 3. Giờ giới nghiêm ban đêm (00:00 – 05:00 sáng GMT+7 → khóa trễ 30s + Sinh trắc học)
+    const night2AmVn = Date.parse("2026-11-28T19:15:00.000Z"); // 02:15 sáng giờ VN (UTC+7)
+    const day14PmVn = Date.parse("2026-11-28T07:15:00.000Z"); // 14:15 chiều giờ VN (UTC+7)
+
+    const nightCheck = evaluateCurfewTimeLock({ amountVnd: 200_000, nowMs: night2AmVn });
+    c.ok(nightCheck.inCurfewWindow, "02:15 sáng thuộc khung Giờ giới nghiêm (00:00–05:00)");
+    c.eq(nightCheck.delaySeconds, CURFEW_DELAY_SECONDS, "Kích hoạt khóa trễ đúng 30 giây suy nghĩ");
+    c.ok(nightCheck.requireBiometric, "Bắt buộc xác thực sinh trắc học trong giờ giới nghiêm");
+
+    const dayCheck = evaluateCurfewTimeLock({ amountVnd: 200_000, nowMs: day14PmVn });
+    c.ok(!dayCheck.inCurfewWindow, "14:15 chiều không bị khóa giờ giới nghiêm");
+    socStore.reset();
   });
 
   console.log("\n────────────────────────────────────────────────────────────────────────");

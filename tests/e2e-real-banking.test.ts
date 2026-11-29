@@ -59,6 +59,11 @@ import { parseVietQr, toPayeeDraftFromQr } from "../lib/vietqr";
 import { isPasteComplete, parsePaymentMessage } from "../lib/hub/paste-to-pay";
 import { computeEla } from "../lib/cv-forensics";
 import {
+  buildMerchantOrderVietQr,
+  evaluateMerchantOrderSettlement,
+  parseMerchantOrderPrompt,
+} from "../lib/agents/merchant-cashier";
+import {
   BIOMETRIC_DAILY_CUMULATIVE_THRESHOLD_VND,
   BIOMETRIC_SINGLE_TXN_THRESHOLD_VND,
   decideBiometric,
@@ -741,6 +746,51 @@ async function main() {
     const dayCheck = evaluateCurfewTimeLock({ amountVnd: 200_000, nowMs: day14PmVn });
     c.ok(!dayCheck.inCurfewWindow, "14:15 chiều không bị khóa giờ giới nghiêm");
     socStore.reset();
+  });
+
+  // E2E-12: Trợ lý Bán hàng & Loa Thần Tài AI (Merchant Cashier & Anti-Fake-Bill Soundbox)
+  await runCase("E2E-12", "Trợ lý Bán hàng & Loa Thần Tài AI bóc tách đơn tự nhiên, sinh EMVCo VietQR Động & chặn Bill giả", async (c) => {
+    const order = parseMerchantOrderPrompt(
+      "Bàn 04: 2 Bạc xỉu đá 35k, 1 Bánh Croissant bơ Pháp 45k, 1 Trà đào cam sả 40k",
+    );
+    c.eq(order.customerOrTable, "Bàn 04", "Bóc tách đúng tên bàn/khách hàng");
+    c.eq(order.items.length, 3, "Bóc tách đủ 3 món trong đơn hàng");
+    c.eq(order.totalAmountVnd, 155_000, "Tính đúng tổng tiền (2×35k + 45k + 40k = 155.000đ)");
+    c.ok(order.transferMemo.startsWith("SEVQR DH"), "Sinh nội dung chuyển khoản chuẩn tiền tố SEVQR DHxxxx");
+
+    const qr = buildMerchantOrderVietQr({
+      institutionCode: "ICB",
+      accountNumber: "103884328541",
+      holderName: "CHU QUAN TRUSTPAY",
+      amountVnd: order.totalAmountVnd,
+      transferMemo: order.transferMemo,
+    });
+    c.ok(qr !== null, "Sinh thành công mã EMVCo VietQR Động cho đơn hàng");
+    c.ok(verifyEmvCrc(qr?.payload ?? ""), "Chuỗi EMVCo VietQR Động có mã kiểm chứng CRC-16/CCITT-FALSE hợp lệ");
+    c.ok((qr?.payload ?? "").includes("5406155000"), "Nhúng đúng Tag 54 số tiền 155.000đ vào mã QR");
+
+    const fullReport = evaluateMerchantOrderSettlement({
+      order,
+      receivedAmountVnd: 155_000,
+    });
+    c.eq(fullReport.verdict, "VERIFIED_FULL", "Xác nhận nhận đủ 155.000đ tiền thật");
+    c.ok(fullReport.voiceAnnouncementText.includes("155.000"), "Loa Thần Tài AI đọc đúng số tiền 155.000 đồng");
+
+    const shortReport = evaluateMerchantOrderSettlement({
+      order,
+      receivedAmountVnd: 100_000,
+    });
+    c.eq(shortReport.verdict, "UNDERPAID_ALERT", "Phát hiện khách chuyển thiếu tiền");
+    c.eq(shortReport.deltaVnd, -55_000, "Tính đúng số tiền còn thiếu 55.000đ");
+
+    const fakeBillReport = evaluateMerchantOrderSettlement({
+      order,
+      receivedAmountVnd: 0,
+      isEditedFakeBill: true,
+      elaTamperingScore: 92,
+    });
+    c.eq(fakeBillReport.verdict, "FAKE_BILL_BLOCKED", "Chặn đứng biên lai chuyển khoản cắt ghép giả mạo");
+    c.eq(fakeBillReport.socSeverity, "CRITICAL", "Đẩy mức cảnh báo CRITICAL sang Trung tâm SOC (/soc)");
   });
 
   console.log("\n────────────────────────────────────────────────────────────────────────");

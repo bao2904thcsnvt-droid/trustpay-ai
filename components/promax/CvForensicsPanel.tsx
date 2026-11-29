@@ -1,8 +1,11 @@
 "use client";
 
 import { useRef, useState, type ChangeEvent } from "react";
-import { Loader2, ScanSearch } from "lucide-react";
+import { Loader2, ScanSearch, ExternalLink } from "lucide-react";
+import Link from "next/link";
 import { analyzeElaFromFile, type ElaImageReport } from "@/lib/cv-forensics";
+import { appendSocEvent } from "@/lib/security/soc-store";
+import { appendAudit } from "@/lib/audit-chain";
 import { useI18n } from "@/components/i18n/I18nProvider";
 
 type ViewMode = "overlay" | "heatmap" | "original";
@@ -30,6 +33,32 @@ export default function CvForensicsPanel() {
       const next = await analyzeElaFromFile(file);
       setReport(next);
       setStatus("done");
+
+      const scoreVal = next.result.tamperingScore;
+      const anomCount = next.result.anomalousBlocks.reduce((sum, val) => sum + val, 0);
+      const totalBlocks = next.result.blocksX * next.result.blocksY;
+
+      appendSocEvent({
+        kind: scoreVal >= 50 ? "AI_HIGH_RISK" : "QR_BLOCKED",
+        severity: scoreVal >= 60 ? "CRITICAL" : scoreVal >= 30 ? "WARNING" : "INFO",
+        title:
+          scoreVal >= 50
+            ? `Pháp y Ảnh Bill ELA phát hiện nghi vấn cắt ghép (${scoreVal}/100)`
+            : `Pháp y Ảnh Bill ELA kiểm định biên lai (${scoreVal}/100)`,
+        detail: `Tệp "${file.name.slice(0, 48)}": phát hiện ${anomCount}/${totalBlocks} khối DCT 8x8 lệch chuẩn nén JPEG (Tampering Score ${scoreVal}/100). Xử lý 100% trong RAM trình duyệt.`,
+      });
+
+      void appendAudit(
+        "QR_INSPECT",
+        {
+          forensics: "ELA_RECEIPT_SCAN",
+          fileName: file.name.slice(0, 48),
+          tamperingScore: scoreVal,
+          anomalousBlocks: anomCount,
+          totalBlocks,
+        },
+        new Date().toISOString(),
+      );
     } catch {
       setReport(null);
       setStatus("failed");
@@ -69,6 +98,12 @@ export default function CvForensicsPanel() {
           </div>
           <p className="text-xs text-slate-500">
             {t.pm.cv.blocks(anomalous, report.result.blocksX * report.result.blocksY)}
+          </p>
+          <p className="text-[11px] font-semibold text-indigo-700">
+            <Link href="/soc" className="inline-flex items-center gap-1 hover:underline">
+              <span>Đã niêm phong bằng chứng ELA vào Chuỗi SHA-256 trên /soc</span>
+              <ExternalLink className="h-3 w-3" />
+            </Link>
           </p>
 
           <div role="group" aria-label={t.pm.cv.heatmap} className="flex flex-wrap gap-1.5">

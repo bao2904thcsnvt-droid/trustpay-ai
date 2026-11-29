@@ -86,6 +86,8 @@ import UserGuideModal, { type GuideTopicIndex } from "@/components/guide/UserGui
 import BeginnerGuideModal, { type BeginnerGuideStep } from "@/components/UserGuideModal";
 import AppDownloadBanner from "@/components/AppDownloadBanner";
 import PaymentCopilot, { type ShowcaseScenarioId } from "@/components/user-wallet/PaymentCopilot";
+import MerchantCashierAgent from "@/components/user-wallet/MerchantCashierAgent";
+import ProactiveFinanceBrief from "@/components/user-wallet/ProactiveFinanceBrief";
 import CallShieldBar from "@/components/user-wallet/CallShieldBar";
 import QrInspector, { type QrCheckResult } from "@/components/user-wallet/QrInspector";
 import SecurityFinOpsPanel from "@/components/finops/SecurityFinOpsPanel";
@@ -1230,7 +1232,7 @@ export default function TrustPayApp() {
     if (
       check.finalLevel === "HIGH" ||
       check.price <= 0 ||
-      check.price > snapshot.balance ||
+      (snapshot.balance > 0 && check.price > snapshot.balance) ||
       !shopBudget ||
       shopBudget.limit - shopBudget.spent < check.price ||
       (check.policy.requireBiometric && shopVerifiedCheckId !== check.id)
@@ -3135,6 +3137,13 @@ export default function TrustPayApp() {
               flaggedSubscriptions={flaggedSubscriptions}
             />
 
+            <ProactiveFinanceBrief
+              budgets={wallet.budgets}
+              subscriptions={wallet.subscriptions}
+              onReallocateBudget={(plan) => handleReallocate(plan, "transfer")}
+              onCancelSubscription={handleCancelSubscription}
+            />
+
             <div className={activeAgent === "transfer" ? "flex flex-col gap-6" : "hidden"}>
               <QuickTip id="transfer" />
               <PaymentCopilot
@@ -3202,6 +3211,23 @@ export default function TrustPayApp() {
                 onAddSubscription={handleAddSubscription}
                 onCancelSubscription={handleCancelSubscription}
                 onToggleLowUsage={handleToggleLowUsage}
+              />
+            </div>
+
+            <div
+              id="tp-agent-merchant"
+              className={activeAgent === "merchant" ? "flex flex-col gap-4 rounded-3xl" : "hidden"}
+            >
+              <MerchantCashierAgent
+                key={`merchant-${resetKey}`}
+                activeAccount={activeRealAccount}
+                onOrderSettled={(amountVnd, orderCode, detail) => {
+                  showToast({
+                    type: "success",
+                    title: `Loa Thần Tài AI: Đã thu +${money(amountVnd)} (${orderCode})`,
+                    description: detail,
+                  });
+                }}
               />
             </div>
 

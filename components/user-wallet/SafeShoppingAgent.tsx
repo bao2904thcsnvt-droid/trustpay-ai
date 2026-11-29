@@ -18,6 +18,9 @@ import {
   Ban,
   Send,
   MousePointerClick,
+  QrCode,
+  ExternalLink,
+  MessageSquareText,
 } from "lucide-react";
 import type {
   AwsPipelineTrace,
@@ -39,6 +42,12 @@ import { formatMoney, formatNumberInput, parseMoneyInput } from "@/lib/wallet/fo
 import { useI18n } from "@/components/i18n/I18nProvider";
 import AwsPipelineBar from "@/components/shared/AwsPipelineBar";
 import BudgetReallocationCta from "@/components/shared/BudgetReallocationCta";
+import QrCodeSvg from "@/components/payments/QrCodeSvg";
+import { buildVietQrPayload } from "@/lib/payments/vietqr-builder";
+import { buildBankTransferDeepLink } from "@/lib/payments/bank-deeplinks";
+import { PAYER_BANK_APPS, type PayeeInstitutionCode } from "@/lib/payments/banks";
+import { appendSocEvent } from "@/lib/security/soc-store";
+import { appendAudit } from "@/lib/audit-chain";
 
 export interface ShopCheckResult {
   id: string;
@@ -128,6 +137,9 @@ export default function SafeShoppingAgent({
   const [targetInput, setTargetInput] = useState("");
   const [priceInput, setPriceInput] = useState("");
   const [productName, setProductName] = useState("");
+  const [sellerBankCode, setSellerBankCode] = useState<PayeeInstitutionCode>("ICB");
+  const [sellerAccountNumber, setSellerAccountNumber] = useState("103884328541");
+  const [sellerHolderName, setSellerHolderName] = useState("SHOP CHINH HANG TRUSTPAY");
   const [isChecking, setIsChecking] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [check, setCheck] = useState<ShopCheckResult | null>(null);
@@ -142,10 +154,33 @@ export default function SafeShoppingAgent({
     setPayError(null);
   };
 
-  const applySample = (sample: { target: string; price: number; productName: string }) => {
+  const applySample = (
+    sample: { target: string; price: number; productName: string },
+    presetType: "trusted" | "suspicious" = "trusted",
+  ) => {
     setTargetInput(sample.target);
     setPriceInput(formatNumberInput(sample.price));
     setProductName(sample.productName);
+    if (presetType === "trusted") {
+      setSellerBankCode("ICB");
+      setSellerAccountNumber("103884328541");
+      setSellerHolderName("TIKI TRADING OFFICIAL");
+    } else {
+      setSellerBankCode("TCB");
+      setSellerAccountNumber("1903888999");
+      setSellerHolderName("SHOP FLASH SALE 99K");
+    }
+    setError(null);
+    resetResult();
+  };
+
+  const applySocialChatSample = () => {
+    setTargetInput("https://shopee.vn/Ban-phim-co-khong-day-Keychron-K2-Pro-Chinh-Hang-i.882910.29182");
+    setPriceInput(formatNumberInput(1_650_000));
+    setProductName("Bàn phím cơ Keychron K2 Pro (Chat Zalo/Shopee Mall)");
+    setSellerBankCode("VCB");
+    setSellerAccountNumber("0071001234567");
+    setSellerHolderName("KEYCHRON VIETNAM OFFICIAL");
     setError(null);
     resetResult();
   };
@@ -222,6 +257,27 @@ export default function SafeShoppingAgent({
       };
       setCheck(next);
       onCheckCompleted(next);
+
+      if (finalLevel === "HIGH") {
+        appendSocEvent({
+          kind: "AI_HIGH_RISK",
+          severity: "CRITICAL",
+          title: `Safe Shopping AI chặn link/shop giả mạo (${finalScore}/100): ${storeLabel}`,
+          detail: `Phát hiện rủi ro CAO khi kiểm tra đơn hàng "${productName.trim() || "Mua sắm online"}" (${formatMoney(price, "vi")}) tại ${storeLabel}. Đã khóa thanh toán & tạo Ticket Ops.`,
+          amountVnd: price,
+        });
+      }
+      void appendAudit(
+        "ANALYSIS",
+        {
+          channel: "SAFE_SHOPPING",
+          target: storeLabel,
+          price,
+          riskLevel: finalLevel,
+          riskScore: finalScore,
+        },
+        new Date().toISOString(),
+      );
     } catch (err) {
       setError(t.shopping.errorServer(err instanceof Error ? err.message : "network"));
     } finally {
@@ -235,6 +291,13 @@ export default function SafeShoppingAgent({
     if (ok) {
       setPaid(true);
       setPayError(null);
+      appendSocEvent({
+        kind: "REAL_TRANSFER",
+        severity: "INFO",
+        title: `Safe Shopping AI · Thanh toán đơn hàng an toàn (${money(check.price)})`,
+        detail: `Đã duyệt an toàn (${check.finalScore}/100) và khởi tạo thanh toán EMVCo VietQR tới ${sellerBankCode} ${sellerAccountNumber} cho "${check.productName || check.report.displayTarget}".`,
+        amountVnd: check.price,
+      });
     } else {
       setPayError(t.shopping.insufficient);
     }
@@ -249,10 +312,43 @@ export default function SafeShoppingAgent({
   const theme = check ? verdictTheme(check.finalLevel) : null;
   const VerdictIcon = theme?.Icon ?? ShieldCheck;
   const blockedByRisk = check?.finalLevel === "HIGH";
-  const insufficientBalance = Boolean(check) && (check?.price ?? 0) > walletBalance && !paid;
+  // Trong chế độ Tiền thật Non-Custodial (walletBalance === 0), thanh toán đi qua VietQR + Deep Link App Ngân hàng thật nên không chặn theo số dư ví
+  const insufficientBalance = Boolean(check) && walletBalance > 0 && (check?.price ?? 0) > walletBalance && !paid;
   const needsAck = check?.finalLevel === "MEDIUM" && !mediumAck;
   const needsBiometric = Boolean(check?.policy.requireBiometric) && biometricVerifiedCheckId !== check?.id;
   const canPay = Boolean(check) && !paid && !blockedByRisk && !budgetExceeded && !insufficientBalance && !needsAck && !needsBiometric;
+
+  const selectedBank = PAYER_BANK_APPS.find((b) => b.code === sellerBankCode) ?? PAYER_BANK_APPS[0];
+  const shopMemo = `SEVQR MUA ${(check?.productName || "DON HANG")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/đ/gi, "d")
+    .replace(/[^A-Za-z0-9 ]/g, " ")
+    .trim()
+    .toUpperCase()
+    .slice(0, 18)}`.trim();
+
+  const shopVietQrPayload =
+    check && canPay
+      ? buildVietQrPayload({
+          bankBin: selectedBank.bin ?? "970415",
+          accountNumber: sellerAccountNumber.replace(/\s+/g, "") || "103884328541",
+          amount: check.price,
+          memo: shopMemo,
+        })
+      : "";
+
+  const shopDeepLink =
+    check && canPay
+      ? buildBankTransferDeepLink({
+          appId: selectedBank.slug,
+          bankBin: selectedBank.bin,
+          accountNumber: sellerAccountNumber.replace(/\s+/g, "") || "103884328541",
+          amount: check.price,
+          memo: shopMemo,
+          accountName: sellerHolderName,
+        })
+      : null;
 
   const reallocationPlan =
     check && budgetExceeded && !blockedByRisk && !paid
@@ -281,7 +377,7 @@ export default function SafeShoppingAgent({
           <button
             type="button"
             disabled={isChecking}
-            onClick={() => applySample(SHOP_SAMPLES.trusted)}
+            onClick={() => applySample(SHOP_SAMPLES.trusted, "trusted")}
             className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-[11px] font-bold text-emerald-700 transition-colors hover:bg-emerald-100 disabled:opacity-60"
           >
             <BadgeCheck className="h-3.5 w-3.5" />
@@ -290,11 +386,20 @@ export default function SafeShoppingAgent({
           <button
             type="button"
             disabled={isChecking}
-            onClick={() => applySample(SHOP_SAMPLES.suspicious)}
+            onClick={() => applySample(SHOP_SAMPLES.suspicious, "suspicious")}
             className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-3 py-1.5 text-[11px] font-bold text-rose-700 transition-colors hover:bg-rose-100 disabled:opacity-60"
           >
             <ShieldAlert className="h-3.5 w-3.5" />
             {t.shopping.sampleSuspicious}
+          </button>
+          <button
+            type="button"
+            disabled={isChecking}
+            onClick={applySocialChatSample}
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-[11px] font-bold text-indigo-700 transition-colors hover:bg-indigo-100 disabled:opacity-60"
+          >
+            <MessageSquareText className="h-3.5 w-3.5" />
+            <span>Dán chat mua hàng Zalo/Shopee + STK</span>
           </button>
         </div>
 
@@ -351,6 +456,41 @@ export default function SafeShoppingAgent({
                 onChange={(e) => setProductName(e.target.value)}
                 placeholder={t.shopping.productPlaceholder}
                 className="w-full rounded-2xl border border-slate-200 bg-slate-50/60 px-3 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#d82d8b] focus:bg-white focus:ring-4 focus:ring-pink-100 focus:outline-none disabled:opacity-60"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 rounded-2xl border border-slate-200/80 bg-slate-50/50 p-3 sm:grid-cols-2">
+            <div>
+              <label htmlFor="tp-shop-bank" className="mb-1 block text-[11px] font-bold text-slate-600">
+                Ngân hàng Người bán (Non-Custodial VietQR)
+              </label>
+              <select
+                id="tp-shop-bank"
+                value={sellerBankCode}
+                disabled={isChecking}
+                onChange={(e) => setSellerBankCode(e.target.value as PayeeInstitutionCode)}
+                className="w-full rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-semibold text-slate-800"
+              >
+                {PAYER_BANK_APPS.map((bank) => (
+                  <option key={bank.code} value={bank.code}>
+                    {bank.shortName} ({bank.bin ?? bank.code})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label htmlFor="tp-shop-stk" className="mb-1 block text-[11px] font-bold text-slate-600">
+                STK Người bán / Shop nhận tiền thật
+              </label>
+              <input
+                id="tp-shop-stk"
+                value={sellerAccountNumber}
+                disabled={isChecking}
+                maxLength={24}
+                onChange={(e) => setSellerAccountNumber(e.target.value)}
+                placeholder="103884328541"
+                className="w-full rounded-xl border border-slate-200 bg-white px-2.5 py-2 font-mono text-xs text-slate-900"
               />
             </div>
           </div>
@@ -524,6 +664,48 @@ export default function SafeShoppingAgent({
               <p className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-700">
                 {payError}
               </p>
+            )}
+
+            {/* Khung EMVCo VietQR Non-Custodial + Deep Link App Ngân hàng thật khi đơn hàng an toàn */}
+            {canPay && shopVietQrPayload && !paid && (
+              <div className="rounded-2xl border border-emerald-200 bg-gradient-to-br from-emerald-50/70 to-teal-50/50 p-4">
+                <div className="flex flex-col gap-4 sm:flex-row sm:items-center">
+                  <div className="mx-auto shrink-0 rounded-2xl border border-emerald-200 bg-white p-2 shadow-2xs sm:mx-0">
+                    <QrCodeSvg
+                      value={shopVietQrPayload}
+                      size={132}
+                      title={`VietQR ${selectedBank.shortName} ${sellerAccountNumber}`}
+                    />
+                  </div>
+                  <div className="min-w-0 flex-1 space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="inline-flex items-center gap-1 rounded-full bg-emerald-600 px-2.5 py-0.5 text-[10px] font-extrabold text-white">
+                        <QrCode className="h-3 w-3" />
+                        EMVCo VietQR · CRC-16: {shopVietQrPayload.slice(-4)}
+                      </span>
+                      <span className="font-mono text-xs font-bold text-emerald-900">
+                        {selectedBank.shortName} · {sellerAccountNumber}
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-700">
+                      Người nhận: <strong>{sellerHolderName}</strong> · Nội dung: <code className="font-mono font-bold text-indigo-800">{shopMemo}</code>
+                    </p>
+                    {shopDeepLink && (
+                      <div className="pt-1">
+                        <a
+                          href={shopDeepLink}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-1.5 text-xs font-bold text-white shadow-2xs hover:bg-indigo-700"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" />
+                          <span>Mở App {selectedBank.shortName} chuyển tiền thật ({money(check.price)})</span>
+                        </a>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
             )}
 
             {/* Hành động */}

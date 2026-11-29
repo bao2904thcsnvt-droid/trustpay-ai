@@ -1,9 +1,9 @@
 "use client";
 
-import { Bot, Wand2, ShoppingCart, Repeat, QrCode } from "lucide-react";
+import { Bot, Wand2, ShoppingCart, Repeat, QrCode, Store } from "lucide-react";
 import { useI18n } from "@/components/i18n/I18nProvider";
 
-export type AgentTab = "transfer" | "qr" | "shopping" | "subscriptions";
+export type AgentTab = "transfer" | "qr" | "shopping" | "subscriptions" | "merchant";
 
 export interface AgentSwitcherProps {
   active: AgentTab;
@@ -13,7 +13,7 @@ export interface AgentSwitcherProps {
 
 /**
  * Bộ chọn "Trợ lý AI hành động thay bạn": Chuyển tiền, Soi mã VietQR, Safe
- * Shopping, Subscription Guard. Điện thoại: thanh tab cuộn ngang có snap.
+ * Shopping, Subscription Guard & Trợ lý Bán hàng / Loa Thần Tài AI.
  */
 export default function AgentSwitcher({ active, onChange, flaggedSubscriptions }: AgentSwitcherProps) {
   const { t } = useI18n();
@@ -22,6 +22,7 @@ export default function AgentSwitcher({ active, onChange, flaggedSubscriptions }
     { id: "qr", label: t.agentsExt.qr, Icon: QrCode },
     { id: "shopping", label: t.agents.shopping, Icon: ShoppingCart },
     { id: "subscriptions", label: t.agents.subscriptions, Icon: Repeat },
+    { id: "merchant", label: "Bán hàng & Loa AI", Icon: Store },
   ];
 
   return (
@@ -36,7 +37,7 @@ export default function AgentSwitcher({ active, onChange, flaggedSubscriptions }
       <div
         role="tablist"
         aria-label={t.agents.title}
-        className="tp-scroll-x flex snap-x snap-mandatory gap-1.5 rounded-2xl bg-slate-100 p-1 sm:grid sm:grid-cols-2 2xl:grid-cols-4"
+        className="tp-scroll-x flex snap-x snap-mandatory gap-1.5 rounded-2xl bg-slate-100 p-1 sm:grid sm:grid-cols-3 2xl:grid-cols-5"
       >
         {tabs.map(({ id, label, Icon }) => (
           <button

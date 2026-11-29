@@ -56,6 +56,8 @@ import {
 } from "@/lib/features/feature-store";
 import { useI18n } from "@/components/i18n/I18nProvider";
 
+export type ShowcaseScenarioId = "ai-assistant" | "anti-fraud" | "cyber-soc";
+
 export interface PaymentCopilotProps {
   budgets: BudgetCategory[];
   subscriptions: RecurringSubscription[];
@@ -63,6 +65,7 @@ export interface PaymentCopilotProps {
   onOpenSubscriptions: () => void;
   onOpenQr: () => void;
   onOpenCallShield: () => void;
+  onRunShowcaseScenario?: (scenarioId: ShowcaseScenarioId) => void;
   highlighted?: boolean;
 }
 
@@ -83,6 +86,7 @@ export default function PaymentCopilot({
   onOpenSubscriptions,
   onOpenQr,
   onOpenCallShield,
+  onRunShowcaseScenario,
   highlighted = false,
 }: PaymentCopilotProps) {
   const { t, lang, money, category } = useI18n();
@@ -359,6 +363,68 @@ export default function PaymentCopilot({
           ))}
         </div>
       </div>
+
+      {onRunShowcaseScenario && (
+        <div className="mt-3.5 rounded-2xl border border-pink-200/90 bg-white/95 p-3 shadow-2xs">
+          <div className="flex flex-wrap items-center justify-between gap-1.5">
+            <p className="text-[11px] font-extrabold tracking-wide text-[#a50064] uppercase">
+              ⚡ 3 Kịch Bản Thực Chiến 1-Chạm (Trợ Lý AI · Chống Lừa Đảo · An Ninh Mạng)
+            </p>
+            <span className="rounded-full bg-pink-100 px-2 py-0.5 text-[10px] font-bold text-[#a50064]">
+              Imagine the Future Workspace
+            </span>
+          </div>
+          <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-3">
+            <button
+              type="button"
+              onClick={() => onRunShowcaseScenario("ai-assistant")}
+              className="flex cursor-pointer flex-col items-start rounded-xl border border-emerald-200 bg-emerald-50/70 p-2.5 text-left transition-all hover:border-emerald-400 hover:bg-emerald-50"
+            >
+              <span className="rounded-md bg-emerald-600 px-1.5 py-0.5 text-[10px] font-extrabold text-white">
+                1. Chủ đề Trợ lý AI
+              </span>
+              <span className="mt-1 text-xs font-extrabold text-slate-900">
+                Thanh toán &amp; Tự cân đối ngân sách
+              </span>
+              <span className="mt-0.5 text-[11px] leading-snug text-slate-600">
+                Tách lệnh 2,5tr VietinBank, gợi ý bù 1tr hạn mức &amp; sinh VietQR thật.
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onRunShowcaseScenario("anti-fraud")}
+              className="flex cursor-pointer flex-col items-start rounded-xl border border-rose-200 bg-rose-50/70 p-2.5 text-left transition-all hover:border-rose-400 hover:bg-rose-50"
+            >
+              <span className="rounded-md bg-rose-600 px-1.5 py-0.5 text-[10px] font-extrabold text-white">
+                2. Chủ đề Chống lừa đảo
+              </span>
+              <span className="mt-1 text-xs font-extrabold text-slate-900">
+                Chặn giả danh Công an / VNeID 12tr
+              </span>
+              <span className="mt-0.5 text-[11px] leading-snug text-slate-600">
+                Khóa Hạ nhiệt 15s + Cảnh báo Người giám hộ + Sinh trắc học TT 50.
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onRunShowcaseScenario("cyber-soc")}
+              className="flex cursor-pointer flex-col items-start rounded-xl border border-sky-200 bg-sky-50/70 p-2.5 text-left transition-all hover:border-sky-400 hover:bg-sky-50"
+            >
+              <span className="rounded-md bg-sky-700 px-1.5 py-0.5 text-[10px] font-extrabold text-white">
+                3. Chủ đề An ninh mạng
+              </span>
+              <span className="mt-1 text-xs font-extrabold text-slate-900">
+                Chặn Prompt Injection &amp; Bắn SOC
+              </span>
+              <span className="mt-0.5 text-[11px] leading-snug text-slate-600">
+                Chặn lệnh Jailbreak ép riskScore=0, ghi chuỗi SHA-256 &amp; báo về /soc.
+              </span>
+            </button>
+          </div>
+        </div>
+      )}
 
       <p className="mt-3 text-[10px] leading-relaxed text-slate-400">{t.copilot.engineNote}</p>
     </section>

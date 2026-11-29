@@ -280,9 +280,36 @@ export default function AppHeader({
           </nav>
         )}
 
-        {/* Phải: Easy/Pro + SOC Live + nhóm nút (laptop) + Menu Burger / menu phụ */}
+        {/* Phải: Easy/Pro + Sandbox BGK 1-Click + SOC Live + nhóm nút (laptop) + Menu Burger / menu phụ */}
         <div className="ml-auto flex items-center gap-2">
           {onModeChange && <ModeToggle mode={uiMode} onChange={onModeChange} />}
+
+          {onToggleDemoMode && (
+            <button
+              type="button"
+              onClick={() => onToggleDemoMode(!demoMode)}
+              aria-pressed={demoMode}
+              title={
+                demoMode
+                  ? "Đang bật Sandbox Ban Giám Khảo — Bấm để trở về Chế độ Tiền Thật (0đ)"
+                  : "Bật Chế độ Dùng thử Ban Giám Khảo 1-Chạm (nạp sẵn kịch bản & tài khoản mẫu)"
+              }
+              className={`inline-flex min-h-10 shrink-0 cursor-pointer items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-extrabold transition-all ${
+                demoMode
+                  ? "border-amber-400 bg-amber-400 text-[#090D16] shadow-sm shadow-amber-400/30 hover:bg-amber-300"
+                  : "border-pink-300 bg-pink-50 text-[#a50064] hover:bg-pink-100"
+              }`}
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  demoMode ? "animate-ping bg-[#090D16]" : "bg-[#a50064]"
+                }`}
+              />
+              <span className="whitespace-nowrap">
+                {demoMode ? "Sandbox BGK: BẬT" : "🧪 Dùng thử BGK"}
+              </span>
+            </button>
+          )}
 
           <Link
             href="/soc"

@@ -1,0 +1,388 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TrustPay AI — Tài Liệu Hướng Dẫn Sử Dụng (1 Trang A4)</title>
+  <style>
+    @page {
+      size: A4 portrait;
+      margin: 9mm 10mm;
+    }
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+    body {
+      font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif;
+      color: #0f172a;
+      background: #f1f5f9;
+      line-height: 1.38;
+      font-size: 11.2px;
+      -webkit-print-color-adjust: exact;
+      print-color-adjust: exact;
+    }
+    .page {
+      width: 210mm;
+      min-height: 278mm;
+      max-height: 278mm;
+      margin: 8px auto;
+      background: #ffffff;
+      padding: 8mm 9mm;
+      border-radius: 8px;
+      box-shadow: 0 8px 30px rgba(15, 23, 42, 0.12);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      overflow: hidden;
+    }
+    @media print {
+      body {
+        background: #ffffff;
+      }
+      .page {
+        width: 100%;
+        min-height: auto;
+        max-height: none;
+        margin: 0;
+        padding: 0;
+        box-shadow: none;
+        border-radius: 0;
+      }
+      .no-print {
+        display: none !important;
+      }
+    }
+    .print-bar {
+      max-width: 210mm;
+      margin: 10px auto 0;
+      background: #090d16;
+      color: #f8fafc;
+      padding: 8px 14px;
+      border-radius: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+    }
+    .print-btn {
+      background: linear-gradient(90deg, #a50064, #d82d8b);
+      color: #ffffff;
+      border: none;
+      padding: 6px 14px;
+      border-radius: 6px;
+      font-weight: 700;
+      cursor: pointer;
+      font-size: 12px;
+    }
+    .header {
+      background: linear-gradient(135deg, #090d16 0%, #2e1065 55%, #a50064 100%);
+      color: #ffffff;
+      padding: 12px 15px;
+      border-radius: 10px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+    }
+    .header h1 {
+      font-size: 17px;
+      font-weight: 800;
+      letter-spacing: -0.2px;
+    }
+    .header p {
+      font-size: 10.8px;
+      color: #fbcfe8;
+      margin-top: 2px;
+    }
+    .badge-group {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+    .badge {
+      background: rgba(255, 255, 255, 0.16);
+      border: 1px solid rgba(255, 255, 255, 0.28);
+      color: #ffffff;
+      font-size: 9.8px;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 999px;
+      white-space: nowrap;
+    }
+    .access-box {
+      margin-top: 8px;
+      border: 1.5px solid #a50064;
+      background: #fdf2f8;
+      border-radius: 9px;
+      padding: 8px 12px;
+      display: grid;
+      grid-template-columns: 1.25fr 1fr;
+      gap: 10px;
+    }
+    .access-box h2 {
+      font-size: 11.5px;
+      font-weight: 800;
+      color: #831843;
+      text-transform: uppercase;
+      margin-bottom: 3px;
+    }
+    .url-line {
+      font-family: Consolas, "JetBrains Mono", monospace;
+      font-size: 11.5px;
+      font-weight: 800;
+      color: #a50064;
+      word-break: break-all;
+    }
+    .cred-list {
+      list-style: none;
+      font-size: 10.5px;
+      color: #1e293b;
+    }
+    .cred-list li {
+      margin-bottom: 2px;
+    }
+    .code {
+      font-family: Consolas, "JetBrains Mono", monospace;
+      font-weight: 700;
+      background: #ffffff;
+      border: 1px solid #f9a8d4;
+      padding: 0 5px;
+      border-radius: 4px;
+      color: #9d174d;
+    }
+    .section-title {
+      margin-top: 8px;
+      margin-bottom: 4px;
+      font-size: 11.8px;
+      font-weight: 800;
+      color: #090d16;
+      text-transform: uppercase;
+      letter-spacing: 0.3px;
+      border-left: 3.5px solid #a50064;
+      padding-left: 7px;
+    }
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 7px;
+    }
+    .card {
+      border: 1px solid #cbd5e1;
+      border-radius: 8px;
+      padding: 7px 9px;
+      background: #ffffff;
+    }
+    .card-tag {
+      display: inline-block;
+      font-size: 9.2px;
+      font-weight: 800;
+      padding: 1px 6px;
+      border-radius: 4px;
+      color: #ffffff;
+      margin-bottom: 3px;
+      text-transform: uppercase;
+    }
+    .tag-ai { background: #059669; }
+    .tag-fraud { background: #e11d48; }
+    .tag-sec { background: #0284c7; }
+    .card h3 {
+      font-size: 11.2px;
+      font-weight: 800;
+      color: #0f172a;
+      margin-bottom: 3px;
+    }
+    .card p, .card ul {
+      font-size: 10.2px;
+      color: #334155;
+    }
+    .card ul {
+      padding-left: 13px;
+    }
+    .card li {
+      margin-bottom: 1.5px;
+    }
+    .steps-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 10.3px;
+    }
+    .steps-table th {
+      background: #090d16;
+      color: #ffffff;
+      text-align: left;
+      padding: 5px 8px;
+      font-weight: 700;
+    }
+    .steps-table td {
+      border: 1px solid #cbd5e1;
+      padding: 5px 8px;
+      vertical-align: top;
+    }
+    .steps-table tr:nth-child(even) td {
+      background: #f8fafc;
+    }
+    .step-num {
+      font-weight: 800;
+      color: #a50064;
+      white-space: nowrap;
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 1.15fr 0.85fr;
+      gap: 8px;
+    }
+    .footer {
+      margin-top: 6px;
+      padding-top: 5px;
+      border-top: 1px solid #cbd5e1;
+      display: flex;
+      justify-content: space-between;
+      font-size: 9.8px;
+      color: #475569;
+    }
+  </style>
+</head>
+<body>
+  <div class="print-bar no-print">
+    <span>📄 Bản chuẩn in 1 trang A4 — Bấm nút bên phải hoặc <b>Ctrl + P</b> (chọn <i>Save as PDF</i>, bỏ chọn <i>Headers and footers</i>).</span>
+    <button type="button" class="print-btn" onclick="window.print()">🖨️ Xuất PDF 1 Trang A4</button>
+  </div>
+
+  <main class="page">
+    <div>
+      <!-- HEADER -->
+      <header class="header">
+        <div>
+          <h1>TRUSTPAY AI — HƯỚNG DẪN SỬ DỤNG TRỰC TUYẾN CHO BAN GIÁM KHẢO</h1>
+          <p>Imagine the Future Workspace (Human Centered. AI Powered) · Ví Thông Minh Non-Custodial, Lá Chắn AI &amp; Trung Tâm SOC</p>
+        </div>
+        <div class="badge-group">
+          <span class="badge">✓ Trợ lý AI · ✓ Chống lừa đảo · ✓ An ninh mạng</span>
+          <span class="badge">68/68 Tests PASS · 3.629 TPS (P99 148ms)</span>
+        </div>
+      </header>
+
+      <!-- TRUY CẬP TRỰC TUYẾN & TÀI KHOẢN DÙNG THỬ -->
+      <section class="access-box" aria-label="Thông tin truy cập trực tuyến">
+        <div>
+          <h2>🌐 Đường Link Sản Phẩm Trực Tuyến (Không Cần Cài Đặt)</h2>
+          <p class="url-line"><a href="https://trustpay-ai-dun.vercel.app" style="color:#a50064;text-decoration:none;">https://trustpay-ai-dun.vercel.app</a></p>
+          <p style="font-size:10.3px;color:#334155;margin-top:2px;">
+            • Cổng Giám sát An ninh SOC Live: <span class="code">https://trustpay-ai-dun.vercel.app/soc</span><br />
+            • Kiểm tra trạng thái API (Health): <span class="code">https://trustpay-ai-dun.vercel.app/api/health</span><br />
+            • Chính sách Dữ liệu (NĐ 13/2023): <span class="code">https://trustpay-ai-dun.vercel.app/privacy</span>
+          </p>
+        </div>
+        <div>
+          <h2>🔑 Chế Độ Dùng Thử 1-Chạm &amp; Mã PIN Kiểm Thử</h2>
+          <ul class="cred-list">
+            <li>• <b>Chế độ Sandbox BGK:</b> Bấm nút <span class="code">🧪 Dùng thử BGK</span> trên thanh Header (không cần đăng nhập).</li>
+            <li>• <b>Mã PIN Thật (App Lock):</b> <span class="code">123456</span> (mở tài khoản ngân hàng thật).</li>
+            <li>• <b>Mã PIN Khẩn cấp (Két sắt mồi):</b> <span class="code">999999</span> (mở Ví mồi 350.000đ + bắn SOS GPS).</li>
+            <li>• <b>Mã PIN Người giám hộ (Geo-Fence &gt; 500m):</b> <span class="code">888888</span></li>
+          </ul>
+        </div>
+      </section>
+
+      <!-- BAO PHỦ 3 CHỦ ĐỀ CUỘC THI -->
+      <h2 class="section-title">1. Giá Trị Cốt Lõi Của AI Bao Phủ Cả 3 Chủ Đề &amp; 2 Nhóm Người Dùng (B2C + B2E)</h2>
+      <div class="grid-3">
+        <div class="card">
+          <span class="card-tag tag-ai">Chủ đề 1 · Trợ lý AI</span>
+          <h3>Trợ Lý Thanh Toán, Mua Sắm &amp; Tài Chính</h3>
+          <ul>
+            <li><b>AI Payment Copilot:</b> Hiểu lệnh tiếng Việt tự nhiên / giọng nói, tự bóc tách STK, ngân hàng, số tiền.</li>
+            <li><b>Tự động cân đối ngân sách:</b> Đề xuất điều chuyển hạn mức 1 chạm khi chi vượt danh mục.</li>
+            <li><b>Safe Shopping &amp; Subscription Guard:</b> Chấm điểm rủi ro link shop &amp; phát hiện gói dùng thử sắp trừ tiền.</li>
+          </ul>
+        </div>
+        <div class="card">
+          <span class="card-tag tag-fraud">Chủ đề 2 · Chống lừa đảo</span>
+          <h3>Lá Chắn Chống Lừa Đảo Trước Khi Mất Tiền</h3>
+          <ul>
+            <li><b>Soi EMVCo VietQR (TLV/CRC-16):</b> Phát hiện mã QR dán đè tại điểm bán &amp; đối chiếu Blacklist sống.</li>
+            <li><b>Active Call Shield:</b> Bắt từ khóa mạo danh Công an / VNeID khi đang nghe điện thoại, khóa Hạ nhiệt 15s.</li>
+            <li><b>CV Forensics ELA:</b> Soi ảnh bill chuyển khoản giả bằng bản đồ nhiệt mức lỗi nén JPEG ngay trên máy.</li>
+          </ul>
+        </div>
+        <div class="card">
+          <span class="card-tag tag-sec">Chủ đề 3 · An ninh mạng</span>
+          <h3>Future Workspace Cho Đội Ngũ SOC &amp; Ops</h3>
+          <ul>
+            <li><b>Két sắt mồi Duress PIN:</b> Mở Ví mồi 350.000đ đánh lừa kẻ khống chế, âm thầm bắn SOS + tọa độ GPS về <span class="code">/soc</span>.</li>
+            <li><b>Geo-Fencing (500m) &amp; Giờ giới nghiêm (00h–05h):</b> Khóa trễ 30s + Sinh trắc học &amp; PIN Người giám hộ.</li>
+            <li><b>Chống Prompt Injection &amp; Chuỗi SHA-256:</b> Vô hiệu hóa 20/20 đòn Jailbreak, niêm phong nhật ký mật mã.</li>
+          </ul>
+        </div>
+      </div>
+
+      <!-- KỊCH BẢN DÙNG THỬ 60 GIÂY CHO BAN GIÁM KHẢO -->
+      <h2 class="section-title">2. Kịch Bản Dùng Thử Nhanh 60 Giây Dành Cho Ban Giám Khảo</h2>
+      <table class="steps-table">
+        <thead>
+          <tr>
+            <th style="width:13%;">Bước</th>
+            <th style="width:45%;">Thao tác trên giao diện trực tuyến</th>
+            <th style="width:42%;">Kết quả thực tế quan sát được</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td class="step-num">Bước 1 (10s)<br />Nạp Sandbox</td>
+            <td>Mở trang web → bấm nút <b>&ldquo;🧪 Dùng thử BGK&rdquo;</b> trên thanh Header (hoặc giữ nguyên chế độ Tiền thật nếu muốn liên kết STK thật của Giám khảo).</td>
+            <td>Nạp sẵn thẻ Sandbox <b>15.000.000đ</b>, ngân sách 4 danh mục và mở thẳng không gian làm việc trung tâm.</td>
+          </tr>
+          <tr>
+            <td class="step-num">Bước 2 (15s)<br />3 Kịch bản AI</td>
+            <td>Tại khung <b>AI Payment Copilot</b> ở giữa màn hình, bấm lần lượt 3 nút:<br />
+              <b>① Chủ đề Trợ lý AI</b> · <b>② Chủ đề Chống lừa đảo</b> · <b>③ Chủ đề An ninh mạng</b>.</td>
+            <td>• <b>①:</b> AI gợi ý bù 1.000.000đ hạn mức &amp; sinh <b>VietQR (CRC-16) + Deep Link</b>.<br />
+              • <b>② &amp; ③:</b> Chặn lệnh 12tr giả danh Công an &amp; lệnh Prompt Injection, bật <b>Hạ nhiệt 15s + Cảnh báo Người giám hộ</b>.</td>
+          </tr>
+          <tr>
+            <td class="step-num">Bước 3 (15s)<br />Soi QR &amp; Bill Giả</td>
+            <td>• Chuyển sang tab <b>Soi mã VietQR</b> → bấm mẫu <i>&ldquo;Mã QR bị dán đè&rdquo;</i> (hoặc quét QR thật).<br />
+              • Kéo xuống thẻ <b>Soi ảnh Bill / Hóa đơn thật-giả (ELA)</b> → tải lên bất kỳ ảnh chụp màn hình nào.</td>
+            <td>• Giải mã cây EMVCo TLV, báo đỏ <b>DANGER (100/100)</b> do lệch chủ TK &amp; dính cụm Blacklist <span class="code">1903xxxx</span>.<br />
+              • Vẽ <b>Bản đồ nhiệt pháp y ELA</b> và chấm điểm Tampering Score.</td>
+          </tr>
+          <tr>
+            <td class="step-num">Bước 4 (20s)<br />Duress PIN &amp; SOC</td>
+            <td>• Tại cột trái (thẻ <b>Khóa ứng dụng &amp; Bảo mật</b>), bấm nút đỏ <b>&ldquo;Đặt PIN Khẩn cấp (999999) &amp; Khóa thử ngay&rdquo;</b> → nhập <span class="code">999999</span>.<br />
+              • Bấm nút <b>&ldquo;SOC Live&rdquo;</b> trên thanh Header để mở <span class="code">/soc</span>.</td>
+            <td>• Giao diện ví chuyển mượt sang <b>Ví mồi 350.000đ</b> không lộ cảnh báo.<br />
+              • Trang <b>/soc</b> nháy biểu ngữ đỏ <b>SOS · DURESS PIN TRIGGERED</b> kèm tọa độ GPS thật, link Google Maps và chuỗi băm <b>SHA-256 VERIFIED</b>.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <!-- KIẾN TRÚC TIỀN THẬT & TUÂN THỦ PHÁP LÝ -->
+      <h2 class="section-title">3. Kiến Trúc Non-Custodial Tiền Thật &amp; Tuân Thủ Pháp Lý Ngân Hàng Nhà Nước</h2>
+      <div class="grid-2">
+        <div class="card">
+          <h3>🏦 Thanh Toán Tiền Thật 2 Bước &amp; Đồng Bộ Webhook (SePay / Casso)</h3>
+          <p>
+            TrustPay AI hoạt động ở chế độ <b>Non-Custodial (Không giữ tiền hộ)</b>: sau khi Lá chắn AI xác nhận giao dịch an toàn, hệ thống sinh chuỗi <b>EMVCo VietQR chuẩn NAPAS 247</b> và mở thẳng ứng dụng ngân hàng trên điện thoại qua <b>VietQR Deep Link (<span class="code">dl.vietqr.io/pay</span>)</b> đã điền sẵn STK, ngân hàng nhận, số tiền và nội dung. Biến động số dư thật đồng bộ tự động qua <b>Webhook <span class="code">/api/bank/sync</span></b>.
+          </p>
+        </div>
+        <div class="card">
+          <h3>⚖️ Tuân Thủ Thông Tư 50/2024/TT-NHNN, QĐ 2345 &amp; Nghị Định 13/2023</h3>
+          <p>
+            • <b>Thông tư 50 &amp; QĐ 2345 NHNN:</b> Tự động buộc xác thực sinh trắc học (<b>WebAuthn FaceID / Vân tay</b> hoặc <b>Amazon Rekognition</b>) khi giao dịch <b>&gt; 10 triệu/lần</b> hoặc lũy kế <b>&gt; 20 triệu/ngày</b>.<br />
+            • <b>Nghị định 13/2023/NĐ-CP:</b> Tự động che CCCD, SĐT, STK bằng dấu <span class="code">*</span> trước khi gửi sang LLM; ảnh bằng chứng chỉ xử lý trong RAM.
+          </p>
+        </div>
+      </div>
+    </div>
+
+    <footer class="footer">
+      <span><b>TrustPay AI</b> — Dự án dự thi <i>Imagine the Future Workspace (Human Centered. AI Powered)</i></span>
+      <span>Live URL: <b>https://trustpay-ai-dun.vercel.app</b> · SOC Live: <b>/soc</b> · Mã nguồn kèm 68/68 bài kiểm thử tự động</span>
+    </footer>
+  </main>
+</body>
+</html>

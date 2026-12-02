@@ -249,6 +249,13 @@ export function recordBankSyncEvents(events: readonly BankSyncEvent[], nowIso: s
     if (!key) continue;
 
     const existing = store.byAccount.get(key);
+    const alreadySeen = Boolean(event.txId && existing?.events.some((item) => item.txId === event.txId));
+    if (alreadySeen && existing) {
+      // Chống tấn công phát lại (Webhook Replay Protection): tuyệt đối không cộng/trừ trùng số dư.
+      touched.set(key, existing);
+      continue;
+    }
+
     const deduped = [event, ...(existing?.events ?? []).filter((item) => item.txId !== event.txId)].slice(
       0,
       MAX_EVENTS_PER_ACCOUNT,

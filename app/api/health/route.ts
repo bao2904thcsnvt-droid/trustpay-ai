@@ -4,24 +4,29 @@ import {
   BIOMETRIC_SINGLE_TXN_THRESHOLD_VND,
 } from "@/lib/compliance/biometric-policy";
 import { isPersistentSyncStoreConfigured } from "@/lib/banking/bank-sync";
+import { isTurnstileServerConfigured, isTurnstileSiteConfigured } from "@/lib/cloudflare";
 
 /**
  * GET /api/health — Điểm kiểm tra sức khỏe & trạng thái sẵn sàng Production (không lộ bí mật).
- * Dùng cho giám sát uptime, Vercel check và minh chứng cấu hình trước Ban Giám Khảo.
+ * Dùng cho Cloudflare Health Check, giám sát uptime, Vercel check và minh chứng cấu hình.
  */
-export async function GET() {
+export async function GET(req?: Request) {
   const hasAwsCreds = Boolean(
     process.env.AWS_ACCESS_KEY_ID?.trim() && process.env.AWS_SECRET_ACCESS_KEY?.trim(),
   );
   const hasFaceReference = Boolean(
     process.env.AWS_S3_BUCKET_NAME?.trim() && process.env.AWS_FACE_REFERENCE_S3_KEY?.trim(),
   );
+  const turnstileEnabled = isTurnstileSiteConfigured() || isTurnstileServerConfigured();
+  const cfProtected = Boolean(req?.headers.get("cf-ray"));
 
   return NextResponse.json(
     {
       ok: true,
       service: "trustpay-ai",
       mode: "non-custodial",
+      turnstileEnabled,
+      cfProtected,
       compliance: {
         circular: "TT 50/2024/TT-NHNN & QD 2345/QD-NHNN",
         singleTxnThresholdVnd: BIOMETRIC_SINGLE_TXN_THRESHOLD_VND,
@@ -35,6 +40,8 @@ export async function GET() {
         sepayServerTokenConfigured: Boolean(process.env.SEPAY_API_TOKEN?.trim()),
         persistentSyncStore: isPersistentSyncStoreConfigured() ? "redis" : "memory",
         rateLimitEnabled: true,
+        turnstileServerConfigured: isTurnstileServerConfigured(),
+        trustCfHeaders: process.env.TRUST_CF_HEADERS === "1",
       },
       timestamp: new Date().toISOString(),
     },

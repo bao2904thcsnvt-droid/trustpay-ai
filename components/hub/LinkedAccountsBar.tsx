@@ -12,6 +12,7 @@ import {
 } from "@/lib/hub/hub-store";
 import { createClientId } from "@/lib/wallet/ledger";
 import { useI18n } from "@/components/i18n/I18nProvider";
+import TurnstileWidget, { isTurnstileClientEnabled, verifyTurnstileOnServer } from "@/components/TurnstileWidget";
 
 export interface LinkedAccountsBarProps {
   accounts: LinkedAccount[];
@@ -46,8 +47,12 @@ export default function LinkedAccountsBar({ accounts, defaultSourceId, onSourceC
   const [holder, setHolder] = useState("");
   const [makeDefault, setMakeDefault] = useState(true);
   const [error, setError] = useState(false);
+  const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
+  const [turnstileResetKey, setTurnstileResetKey] = useState(0);
+  const [turnstileError, setTurnstileError] = useState<string | null>(null);
+  const [verifyingBot, setVerifyingBot] = useState(false);
 
-  const handleAdd = (event: FormEvent<HTMLFormElement>) => {
+  const handleAdd = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const institution = findInstitution(code);
     const normalized = normalizeAccountNumber(accountNumber);
@@ -55,6 +60,20 @@ export default function LinkedAccountsBar({ accounts, defaultSourceId, onSourceC
       setError(true);
       return;
     }
+    setError(false);
+    setTurnstileError(null);
+
+    if (isTurnstileClientEnabled()) {
+      setVerifyingBot(true);
+      const check = await verifyTurnstileOnServer(turnstileToken);
+      setVerifyingBot(false);
+      setTurnstileResetKey((n) => n + 1);
+      if (!check.ok) {
+        setTurnstileError(check.message);
+        return;
+      }
+    }
+
     const account: LinkedAccount = {
       id: createClientId("ACC"),
       institutionCode: institution.code,
@@ -69,6 +88,7 @@ export default function LinkedAccountsBar({ accounts, defaultSourceId, onSourceC
     setAccountNumber("");
     setHolder("");
     setError(false);
+    setTurnstileToken(null);
   };
 
   return (
@@ -162,7 +182,7 @@ export default function LinkedAccountsBar({ accounts, defaultSourceId, onSourceC
       )}
 
       {adding && (
-        <form onSubmit={handleAdd} className="mt-3 grid grid-cols-1 gap-2 rounded-2xl border border-slate-200 bg-slate-50 p-3 sm:grid-cols-3">
+        <form onSubmit={(e) => void handleAdd(e)} className="mt-3 grid grid-cols-1 gap-2 rounded-2xl border border-slate-200 bg-slate-50 p-3 sm:grid-cols-3">
           <p className="text-xs font-bold text-slate-800 sm:col-span-3">{t.hub.addTitle}</p>
           <label className="block">
             <span className="mb-1 block text-[11px] font-semibold text-slate-600">{t.hub.bank}</span>
@@ -205,10 +225,24 @@ export default function LinkedAccountsBar({ accounts, defaultSourceId, onSourceC
             <input type="checkbox" checked={makeDefault} onChange={(event) => setMakeDefault(event.target.checked)} className="h-4 w-4 accent-[#a50064]" />
             {t.hub.makeDefault}
           </label>
+          <TurnstileWidget
+            action="bank-link"
+            resetKey={turnstileResetKey}
+            onTokenChange={(tok) => {
+              setTurnstileToken(tok);
+              if (tok) setTurnstileError(null);
+            }}
+            className="sm:col-span-3"
+          />
           {error && <p className="text-[11px] font-semibold text-rose-700 sm:col-span-3">{t.hub.invalid}</p>}
+          {turnstileError && <p className="text-[11px] font-semibold text-rose-700 sm:col-span-3">{turnstileError}</p>}
           <div className="flex flex-wrap items-center gap-2 sm:col-span-3">
-            <button type="submit" className="cursor-pointer rounded-xl bg-gradient-to-r from-[#a50064] to-[#d82d8b] px-4 py-2 text-xs font-bold text-white">
-              {t.hub.save}
+            <button
+              type="submit"
+              disabled={verifyingBot}
+              className="cursor-pointer rounded-xl bg-gradient-to-r from-[#a50064] to-[#d82d8b] px-4 py-2 text-xs font-bold text-white disabled:opacity-60"
+            >
+              {verifyingBot ? "Đang xác minh..." : t.hub.save}
             </button>
             <button
               type="button"

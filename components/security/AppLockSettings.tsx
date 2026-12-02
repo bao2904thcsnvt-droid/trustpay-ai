@@ -39,6 +39,7 @@ import {
   useSocState,
 } from "@/lib/security/soc-store";
 import { useI18n } from "@/components/i18n/I18nProvider";
+import TurnstileWidget, { isTurnstileClientEnabled, verifyTurnstileOnServer } from "@/components/TurnstileWidget";
 
 export interface AppLockSettingsProps {
   onToast: (toast: { type: "success" | "info" | "warning"; title: string; description: string }) => void;
@@ -72,6 +73,9 @@ export default function AppLockSettings({ onToast }: AppLockSettingsProps) {
   const [guardianPinInput, setGuardianPinInput] = useState("");
   const [locatingGps, setLocatingGps] = useState(false);
   const [safeZoneLabel, setSafeZoneLabel] = useState("Nhà riêng / Cơ quan");
+  const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
+  const [turnstileResetKey, setTurnstileResetKey] = useState(0);
+  const [turnstileError, setTurnstileError] = useState<string | null>(null);
 
   const enabled = hub.appLock.enabled;
   const currentVnHour = hasMounted ? getVietnamHour() : 12;
@@ -112,8 +116,21 @@ export default function AppLockSettings({ onToast }: AppLockSettingsProps) {
     }
   };
 
-  const savePin = () => {
-    if (!isValidPin(newPin) || !setAppPin(newPin, createPinSalt())) {
+  const savePin = async () => {
+    if (!isValidPin(newPin)) {
+      setPinError(true);
+      return;
+    }
+    if (isTurnstileClientEnabled()) {
+      const check = await verifyTurnstileOnServer(turnstileToken);
+      setTurnstileResetKey((n) => n + 1);
+      if (!check.ok) {
+        setTurnstileError(check.message);
+        return;
+      }
+      setTurnstileError(null);
+    }
+    if (!setAppPin(newPin, createPinSalt())) {
       setPinError(true);
       return;
     }
@@ -123,11 +140,19 @@ export default function AppLockSettings({ onToast }: AppLockSettingsProps) {
     onToast({ type: "success", title: t.lock.pinSaved, description: t.lock.title });
   };
 
-  const handleSaveDuressPin = (pinToSave: string, lockImmediately = false) => {
+  const handleSaveDuressPin = async (pinToSave: string, lockImmediately = false) => {
     const clean = pinToSave.replace(/\D/g, "").slice(0, 6);
     if (!isValidPin(clean)) {
       setDuressError("Mã PIN Khẩn cấp phải gồm đúng 6 chữ số.");
       return;
+    }
+    if (isTurnstileClientEnabled()) {
+      const check = await verifyTurnstileOnServer(turnstileToken);
+      setTurnstileResetKey((n) => n + 1);
+      if (!check.ok) {
+        setDuressError(check.message);
+        return;
+      }
     }
     const ok = setDuressPin(clean, hub.appLock.pinSalt, hub.appLock.pinHash);
     if (!ok) {
@@ -308,6 +333,20 @@ export default function AppLockSettings({ onToast }: AppLockSettingsProps) {
             </div>
           )}
           {pinError && <p className="text-[11px] font-semibold text-rose-700">{t.lock.pinInvalid}</p>}
+          {turnstileError && <p className="text-[11px] font-semibold text-rose-700">{turnstileError}</p>}
+          {(pinOpen || duressOpen) && (
+            <TurnstileWidget
+              action="pin-security-setup"
+              resetKey={turnstileResetKey}
+              onTokenChange={(tok) => {
+                setTurnstileToken(tok);
+                if (tok) {
+                  setTurnstileError(null);
+                  setDuressError(null);
+                }
+              }}
+            />
+          )}
         </div>
       </div>
 

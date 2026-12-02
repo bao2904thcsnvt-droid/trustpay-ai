@@ -17,6 +17,7 @@ import { POST as bankSyncPost, GET as bankSyncGet } from "../app/api/bank/sync/r
 import { POST as analyzePost } from "../app/api/analyze/route";
 import { GET as healthGet } from "../app/api/health/route";
 import { checkRateLimit, resetRateLimiter } from "../lib/security/rate-limit";
+import { getRealClientIp, isScannerProbePath, verifyTurnstileToken } from "../lib/cloudflare";
 import {
   computeDistanceMeters,
   createDecoyLinkedAccount,
@@ -791,6 +792,161 @@ async function main() {
     });
     c.eq(fakeBillReport.verdict, "FAKE_BILL_BLOCKED", "Chặn đứng biên lai chuyển khoản cắt ghép giả mạo");
     c.eq(fakeBillReport.socSeverity, "CRITICAL", "Đẩy mức cảnh báo CRITICAL sang Trung tâm SOC (/soc)");
+  });
+
+  // E2E-13: Lớp bảo mật biên Cloudflare (Turnstile Fail-Safe/Fail-Closed, Trusted IP, Health, Scanner & Webhook Replay)
+  await runCase("E2E-13", "Cloudflare Security: /api/health, Turnstile Fail-Safe/Fail-Closed, Trusted IP, Scanner & Webhook Replay", async (c) => {
+    const prevSecret = process.env.CLOUDFLARE_TURNSTILE_SECRET_KEY;
+    const prevSite = process.env.CLOUDFLARE_TURNSTILE_SITE_KEY;
+    const prevTrustCf = process.env.TRUST_CF_HEADERS;
+    const prevWebhookSecret = process.env.WEBHOOK_SECRET_KEY;
+
+    try {
+      // 1. /api/health không có cf-ray & chưa bật Turnstile
+      delete process.env.CLOUDFLARE_TURNSTILE_SECRET_KEY;
+      delete process.env.CLOUDFLARE_TURNSTILE_SITE_KEY;
+      const healthDirect = await healthGet(new Request("http://localhost:3000/api/health"));
+      c.eq(healthDirect.status, 200, "GET /api/health (direct) trả HTTP 200");
+      const directJson = (await healthDirect.json()) as {
+        ok: boolean;
+        cfProtected: boolean;
+        turnstileEnabled: boolean;
+      };
+      c.ok(directJson.ok, "/api/health direct trả ok=true");
+      c.ok(!directJson.cfProtected, "Không có header cf-ray → cfProtected=false");
+      c.ok(!directJson.turnstileEnabled, "Chưa đặt Site/Secret key → turnstileEnabled=false");
+
+      // 2. /api/health có header cf-ray & đã cấu hình Turnstile
+      process.env.CLOUDFLARE_TURNSTILE_SITE_KEY = "0x4AAAAAAA_TEST_SITE_KEY";
+      const healthCf = await healthGet(
+        new Request("http://localhost:3000/api/health", {
+          headers: { "cf-ray": "8f1234567890abcd-SGN" },
+        }),
+      );
+      const cfJson = (await healthCf.json()) as { cfProtected: boolean; turnstileEnabled: boolean };
+      c.ok(cfJson.cfProtected, "Có header cf-ray → cfProtected=true");
+      c.ok(cfJson.turnstileEnabled, "Có Site Key → turnstileEnabled=true");
+
+      // 3. Turnstile Fail-Safe (trống secret → bypass)
+      const bypassed = await verifyTurnstileToken(null, "1.2.3.4");
+      c.ok(bypassed.success && bypassed.bypassed, "Trống CLOUDFLARE_TURNSTILE_SECRET_KEY → tự động bypass (Fail-Safe)");
+
+      // 4. Turnstile Fail-Closed (có secret → chặn 400 / 403 / 503, duyệt 200 khi hợp lệ)
+      process.env.CLOUDFLARE_TURNSTILE_SECRET_KEY = "0x4AAAAAAA_TEST_SECRET";
+      const missingRes = await verifyTurnstileToken("", "1.2.3.4");
+      c.ok(!missingRes.success && missingRes.status === 400, "Có secret nhưng thiếu token → chặn HTTP 400");
+
+      const invalidFetch = (async () =>
+        new Response(JSON.stringify({ success: false, "error-codes": ["invalid-input-response"] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        })) as typeof fetch;
+      const invalidRes = await verifyTurnstileToken("bad-token", "1.2.3.4", invalidFetch);
+      c.ok(!invalidRes.success && invalidRes.status === 403, "Token sai / hết hạn → chặn HTTP 403");
+
+      const networkErrFetch = (async () => {
+        throw new Error("ECONNRESET");
+      }) as unknown as typeof fetch;
+      const netErrRes = await verifyTurnstileToken("some-token", "1.2.3.4", networkErrFetch);
+      c.ok(!netErrRes.success && netErrRes.status === 503, "Lỗi mạng tới Cloudflare → chặn HTTP 503 (Fail-Closed)");
+
+      const validFetch = (async () =>
+        new Response(JSON.stringify({ success: true, hostname: "app.trustpay.vn" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        })) as typeof fetch;
+      const okRes = await verifyTurnstileToken("valid-token-xyz", "1.2.3.4", validFetch);
+      c.ok(okRes.success && !okRes.bypassed && okRes.status === 200, "Token hợp lệ → vượt qua xác minh HTTP 200");
+
+      // 5. getRealClientIp — chỉ tin CF-Connecting-IP khi TRUST_CF_HEADERS=1
+      const spoofedReq = new Request("http://localhost:3000/api/analyze", {
+        headers: {
+          "cf-connecting-ip": "8.8.8.8",
+          "x-forwarded-for": "203.113.10.25, 10.0.0.1",
+        },
+      });
+      process.env.TRUST_CF_HEADERS = "0";
+      c.eq(getRealClientIp(spoofedReq), "203.113.10.25", "TRUST_CF_HEADERS=0 bỏ qua CF-Connecting-IP giả mạo");
+      process.env.TRUST_CF_HEADERS = "1";
+      c.eq(getRealClientIp(spoofedReq), "8.8.8.8", "TRUST_CF_HEADERS=1 đọc đúng IP thật từ CF-Connecting-IP");
+
+      // 6. Scanner probe path blocking vs. exemptions
+      c.ok(isScannerProbePath("/.env"), "Chặn đường dẫn quét /.env");
+      c.ok(isScannerProbePath("/.git/config"), "Chặn đường dẫn quét /.git/config");
+      c.ok(isScannerProbePath("/wp-admin/install.php"), "Chặn đường dẫn quét /wp-admin");
+      c.ok(isScannerProbePath("/phpmyadmin"), "Chặn đường dẫn quét /phpmyadmin");
+      c.ok(!isScannerProbePath("/api/bank/sync"), "Không chặn Webhook /api/bank/sync");
+      c.ok(!isScannerProbePath("/api/health"), "Không chặn /api/health");
+      c.ok(!isScannerProbePath("/.well-known/acme-challenge/token123"), "Miễn trừ ACME /.well-known/acme-challenge/*");
+
+      // 7. Webhook /api/bank/sync KHÔNG bị chặn bởi Turnstile khi có Cloudflare headers & chống replay txId
+      process.env.WEBHOOK_SECRET_KEY = "cf-webhook-secret-999";
+      const cfWebhookPayload = JSON.stringify({
+        id: "CF-REPLAY-TX-777",
+        gateway: "VietinBank",
+        accountNumber: "103884329999",
+        transferType: "in",
+        transferAmount: 25_000,
+        accumulated: 125_000,
+        content: "SEVQR CF TEST",
+        referenceCode: "CF-REPLAY-TX-777",
+      });
+
+      const firstWebhook = await bankSyncPost(
+        new Request("http://localhost:3000/api/bank/sync", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: "Apikey cf-webhook-secret-999",
+            "cf-ray": "8f1234567890abcd-SGN",
+            "cf-connecting-ip": "173.245.48.10",
+          },
+          body: cfWebhookPayload,
+        }),
+      );
+      c.eq(firstWebhook.status, 200, "Webhook SePay đi qua Cloudflare KHÔNG bị Turnstile chặn (HTTP 200)");
+      const firstBody = (await firstWebhook.json()) as { processed: number; replayed: boolean; newBalance: number };
+      c.eq(firstBody.processed, 1, "Lần gửi đầu xử lý đúng 1 giao dịch");
+      c.ok(!firstBody.replayed, "Lần gửi đầu không phải replay");
+
+      const replayWebhook = await bankSyncPost(
+        new Request("http://localhost:3000/api/bank/sync", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: "Apikey cf-webhook-secret-999",
+            "cf-ray": "8f1234567890abce-SGN",
+          },
+          body: cfWebhookPayload,
+        }),
+      );
+      c.eq(replayWebhook.status, 200, "Replay Webhook trả 200 idempotent để SePay không retry vô hạn");
+      const replayBody = (await replayWebhook.json()) as { processed: number; replayed: boolean; replayedCount: number };
+      c.eq(replayBody.processed, 0, "Replay protection bỏ qua giao dịch trùng txId (processed=0)");
+      c.ok(replayBody.replayed && replayBody.replayedCount === 1, "Đánh dấu chính xác replayed=true");
+
+      const badSecretWebhook = await bankSyncPost(
+        new Request("http://localhost:3000/api/bank/sync", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: "Apikey wrong-key",
+            "cf-ray": "8f1234567890abcf-SGN",
+          },
+          body: cfWebhookPayload,
+        }),
+      );
+      c.eq(badSecretWebhook.status, 401, "Từ chối HTTP 401 khi sai WEBHOOK_SECRET_KEY dù có Cloudflare header");
+    } finally {
+      if (prevSecret === undefined) delete process.env.CLOUDFLARE_TURNSTILE_SECRET_KEY;
+      else process.env.CLOUDFLARE_TURNSTILE_SECRET_KEY = prevSecret;
+      if (prevSite === undefined) delete process.env.CLOUDFLARE_TURNSTILE_SITE_KEY;
+      else process.env.CLOUDFLARE_TURNSTILE_SITE_KEY = prevSite;
+      if (prevTrustCf === undefined) delete process.env.TRUST_CF_HEADERS;
+      else process.env.TRUST_CF_HEADERS = prevTrustCf;
+      if (prevWebhookSecret === undefined) delete process.env.WEBHOOK_SECRET_KEY;
+      else process.env.WEBHOOK_SECRET_KEY = prevWebhookSecret;
+    }
   });
 
   console.log("\n────────────────────────────────────────────────────────────────────────");

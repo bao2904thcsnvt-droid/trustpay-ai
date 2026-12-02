@@ -40,6 +40,7 @@ import {
 } from "@/lib/hub/paste-to-pay";
 import { useI18n } from "@/components/i18n/I18nProvider";
 import PayeeFields, { resolvePayeeDraft, type PayeeDraft } from "@/components/payments/PayeeFields";
+import TurnstileWidget, { isTurnstileClientEnabled } from "@/components/TurnstileWidget";
 
 interface DetectedBarcodeLike {
   rawValue: string;
@@ -169,6 +170,8 @@ export default function TransactionInputPanel({
   const [pasteText, setPasteText] = useState("");
   const [pasteNote, setPasteNote] = useState<string | null>(null);
   const [pasteBusy, setPasteBusy] = useState(false);
+  const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
+  const [turnstileResetKey, setTurnstileResetKey] = useState(0);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const pasteFileRef = useRef<HTMLInputElement | null>(null);
@@ -232,6 +235,10 @@ export default function TransactionInputPanel({
       setErrorMsg(payeeStatus.message);
       return;
     }
+    if (isTurnstileClientEnabled() && !turnstileToken) {
+      setErrorMsg("Vui lòng hoàn tất xác minh chống bot Cloudflare Turnstile trước khi phân tích giao dịch.");
+      return;
+    }
 
     // Vòng 3: nối STK người nhận thật vào lệnh để Lá chắn AI đối chiếu đúng tài khoản sẽ nhận tiền.
     const analysisCommand = buildAnalysisCommand(trimmed, readyPayee);
@@ -254,6 +261,7 @@ export default function TransactionInputPanel({
       const { result, trace } = await requestTransactionAnalysis(
         payload,
         imageBase64 ? "IMAGE_EVIDENCE" : "CONTEXT_CHECK",
+        { turnstileToken },
       );
       onAnalysisComplete(result, {
         commandText: analysisCommand,
@@ -267,6 +275,9 @@ export default function TransactionInputPanel({
     } finally {
       setIsAnalyzing(false);
       onAnalyzingChange?.(false);
+      if (isTurnstileClientEnabled()) {
+        setTurnstileResetKey((n) => n + 1);
+      }
     }
   };
 
@@ -666,6 +677,15 @@ export default function TransactionInputPanel({
             </div>
           )}
         </div>
+
+        <TurnstileWidget
+          action="transaction-analyze"
+          resetKey={turnstileResetKey}
+          onTokenChange={(tok) => {
+            setTurnstileToken(tok);
+            if (tok) setErrorMsg(null);
+          }}
+        />
 
         {errorMsg && (
           <div className="flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-700">

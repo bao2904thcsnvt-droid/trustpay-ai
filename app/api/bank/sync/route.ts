@@ -273,20 +273,37 @@ export async function POST(request: Request) {
     );
   }
 
-  const updatedRecords = recordBankSyncEvents(events, nowIso);
-  await Promise.all(updatedRecords.map((rec) => persistBankSyncRecordAsync(rec)));
-  const primary = updatedRecords[0] ?? null;
+  // Kiểm tra chống phát lại (Webhook Replay Protection) trước khi ghi sổ
+  const replayChecks = await Promise.all(
+    events.map(async (ev) => {
+      const existing = await readBankSyncRecordAsync(ev.accountNumber);
+      const isDuplicate = Boolean(ev.txId && existing?.events.some((item) => item.txId === ev.txId));
+      return { ev, isDuplicate };
+    }),
+  );
+  const freshEvents = replayChecks.filter((item) => !item.isDuplicate).map((item) => item.ev);
+  const replayedCount = replayChecks.length - freshEvents.length;
+
+  const updatedRecords = freshEvents.length > 0 ? recordBankSyncEvents(freshEvents, nowIso) : [];
+  if (updatedRecords.length > 0) {
+    await Promise.all(updatedRecords.map((rec) => persistBankSyncRecordAsync(rec)));
+  }
+  const primary =
+    updatedRecords[0] ??
+    (events[0] ? await readBankSyncRecordAsync(events[0].accountNumber) : null);
 
   return NextResponse.json(
     {
       ok: true,
       success: true,
-      processed: events.length,
+      processed: freshEvents.length,
+      replayedCount,
+      replayed: freshEvents.length === 0 && replayedCount > 0,
       accountNumber: primary?.accountNumber ?? null,
       bankCode: primary?.bankCode ?? null,
       newBalance: primary?.newBalance ?? null,
       latestEvent: primary?.latestEvent ?? null,
-      updatedAt: nowIso,
+      updatedAt: primary?.updatedAt ?? nowIso,
       storageMode: isPersistentSyncStoreConfigured() ? "redis" : "memory",
     },
     { status: 200, headers: NO_STORE_HEADERS },

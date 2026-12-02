@@ -37,15 +37,11 @@ function getStore(): Map<string, number[]> {
   return g[GLOBAL_KEY] as Map<string, number[]>;
 }
 
-/** Trích xuất IP khách thực tế từ header proxy (Vercel / Cloudflare / Reverse Proxy). */
+import { getRealClientIp } from "@/lib/cloudflare";
+
+/** Trích xuất IP khách thực tế từ header proxy (chỉ tin cậy CF-Connecting-IP khi TRUST_CF_HEADERS=1). */
 export function extractClientIp(request: Request): string | null {
-  const xff = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
-  if (xff) return xff.slice(0, 64);
-  const realIp = request.headers.get("x-real-ip")?.trim();
-  if (realIp) return realIp.slice(0, 64);
-  const cfIp = request.headers.get("cf-connecting-ip")?.trim();
-  if (cfIp) return cfIp.slice(0, 64);
-  return null;
+  return getRealClientIp(request);
 }
 
 /** Kiểm tra và ghi nhận một request theo cửa sổ trượt. */

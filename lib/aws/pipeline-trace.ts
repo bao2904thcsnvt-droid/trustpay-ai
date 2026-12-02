@@ -161,11 +161,16 @@ export interface AnalyzeCallResult {
 export async function requestTransactionAnalysis(
   payload: TransactionAnalysisRequest,
   kind: Exclude<AwsPipelineKind, "FACE_MATCH">,
+  options?: { turnstileToken?: string | null },
 ): Promise<AnalyzeCallResult> {
   const started = nowMs();
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (options?.turnstileToken?.trim()) {
+    headers["x-turnstile-token"] = options.turnstileToken.trim();
+  }
   const response = await fetch("/api/analyze", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify(payload),
     cache: "no-store",
   });

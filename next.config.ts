@@ -37,6 +37,29 @@ const nextConfig: NextConfig = {
         ],
       },
       {
+        // Các route API & bảng chỉ huy SOC luôn khóa tuyệt đối X-Frame-Options: DENY
+        source: "/api/(.*)",
+        headers: [
+          {
+            key: "X-Frame-Options",
+            value: "DENY",
+          },
+          {
+            key: "Cache-Control",
+            value: "no-store",
+          },
+        ],
+      },
+      {
+        source: "/soc",
+        headers: [
+          {
+            key: "X-Frame-Options",
+            value: "DENY",
+          },
+        ],
+      },
+      {
         source: "/.well-known/assetlinks.json",
         headers: [
           {

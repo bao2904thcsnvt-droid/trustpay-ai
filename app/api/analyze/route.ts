@@ -34,6 +34,7 @@ import {
   redactJsonForPrompt,
 } from "@/lib/security/prompt-redaction";
 import { checkRateLimit } from "@/lib/security/rate-limit";
+import { getRealClientIp, verifyTurnstileToken } from "@/lib/cloudflare";
 
 /**
  * Telemetry vận hành trả qua HTTP header (KHÔNG chèn vào JSON hợp đồng):
@@ -490,15 +491,27 @@ export async function POST(request: Request) {
   };
   let ocrMode: OcrMode = "none";
 
-  let body: TransactionAnalysisRequest;
+  let body: TransactionAnalysisRequest & { turnstileToken?: string };
   try {
-    body = (await request.json()) as TransactionAnalysisRequest;
+    body = (await request.json()) as TransactionAnalysisRequest & { turnstileToken?: string };
   } catch {
     body = {
       commandText: "",
       currentBudgets: DEFAULT_BUDGETS,
       blacklist: DEFAULT_BLACKLIST,
     };
+  }
+
+  // Lớp chống bot Cloudflare Turnstile (Fail-Safe ở local/test khi chưa đặt key; Fail-Closed trên Production)
+  const turnstileToken =
+    request.headers.get("x-turnstile-token") ??
+    (typeof body.turnstileToken === "string" ? body.turnstileToken : null);
+  const turnstileVerdict = await verifyTurnstileToken(turnstileToken, getRealClientIp(request));
+  if (!turnstileVerdict.success) {
+    return NextResponse.json(
+      { error: turnstileVerdict.error, message: turnstileVerdict.message },
+      { status: turnstileVerdict.status, headers: { "cache-control": "no-store" } },
+    );
   }
 
   const commandText = body.commandText || "";

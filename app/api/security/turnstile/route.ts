@@ -1,15 +1,34 @@
 import { NextResponse } from "next/server";
-import { getRealClientIp, verifyTurnstileToken } from "@/lib/cloudflare";
+import {
+  buildTurnstileSetCookieHeader,
+  createTurnstileSessionValue,
+  getRealClientIp,
+  isTurnstileServerConfigured,
+  verifyTurnstileSessionCookie,
+  verifyTurnstileToken,
+} from "@/lib/cloudflare";
 import { checkRateLimit } from "@/lib/security/rate-limit";
 
 const NO_STORE_HEADERS = { "cache-control": "no-store" };
 
 /**
- * POST /api/security/turnstile — Xác thực mã Cloudflare Turnstile phía máy chủ cho các thao tác
- * bảo mật nhạy cảm phía client (liên kết tài khoản ngân hàng thật, đặt Mã PIN / Két sắt mồi Duress PIN).
- *
- * - Khi chưa cấu hình `CLOUDFLARE_TURNSTILE_SECRET_KEY` (local/test): tự động bypass an toàn (`200 OK`).
- * - Khi đã cấu hình trên Production: fail-closed (`400` / `403` / `503`).
+ * GET /api/security/turnstile — Kiểm tra trình duyệt hiện tại đã có Cookie phiên Turnstile
+ * `tp_cf_session` (ký HMAC-SHA256, hiệu lực 15 phút, gắn IP) hợp lệ hay chưa.
+ */
+export async function GET(request: Request) {
+  const required = isTurnstileServerConfigured();
+  const verified = !required || verifyTurnstileSessionCookie(request);
+  return NextResponse.json(
+    { ok: true, required, verified },
+    { status: 200, headers: NO_STORE_HEADERS },
+  );
+}
+
+/**
+ * POST /api/security/turnstile — Xác thực mã Cloudflare Turnstile phía máy chủ và cấp
+ * Cookie phiên `tp_cf_session` (HttpOnly, SameSite=Lax, Secure, hiệu lực 15 phút, gắn IP)
+ * để mọi thao tác trong phiên (1-Click Showcase, Soi VietQR, Safe Shopping, Liên kết ngân hàng,
+ * Đặt PIN / Duress PIN) hoạt động mượt mà không bị lặp CAPTCHA.
  */
 export async function POST(request: Request) {
   const limit = checkRateLimit(request, { bucket: "turnstile", limit: 30, windowMs: 60_000 });
@@ -23,6 +42,14 @@ export async function POST(request: Request) {
           "retry-after": String(limit.retryAfterSec),
         },
       },
+    );
+  }
+
+  // Nếu trình duyệt đã có cookie phiên HMAC hợp lệ → gia hạn/xác nhận ngay
+  if (isTurnstileServerConfigured() && verifyTurnstileSessionCookie(request)) {
+    return NextResponse.json(
+      { ok: true, bypassed: false, viaSessionCookie: true },
+      { status: 200, headers: NO_STORE_HEADERS },
     );
   }
 
@@ -44,8 +71,16 @@ export async function POST(request: Request) {
     );
   }
 
+  const headers: Record<string, string> = { ...NO_STORE_HEADERS };
+  if (!verdict.bypassed) {
+    const sessionValue = createTurnstileSessionValue(remoteIp);
+    if (sessionValue) {
+      headers["set-cookie"] = buildTurnstileSetCookieHeader(sessionValue, request);
+    }
+  }
+
   return NextResponse.json(
-    { ok: true, bypassed: verdict.bypassed },
-    { status: 200, headers: NO_STORE_HEADERS },
+    { ok: true, bypassed: verdict.bypassed, sessionIssued: Boolean(headers["set-cookie"]) },
+    { status: 200, headers },
   );
 }

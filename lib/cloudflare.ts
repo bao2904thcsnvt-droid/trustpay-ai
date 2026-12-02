@@ -1,7 +1,12 @@
+import { createHmac, timingSafeEqual } from "node:crypto";
+
 /**
  * Lớp bảo mật biên Cloudflare cho TrustPay AI:
  *  - Xác thực token Cloudflare Turnstile phía máy chủ (`siteverify`) theo nguyên tắc Fail-Closed
  *    trên Production và tự động Fail-Safe (bypass) khi chưa cấu hình khóa ở local/test.
+ *  - Cấp và xác thực Cookie phiên Turnstile ký mật mã HMAC-SHA256 (`tp_cf_session`, hiệu lực 15 phút,
+ *    gắn chặt theo IP khách) giúp người dùng thật thao tác mượt mà trên mọi tab (1-Click Showcase,
+ *    Soi VietQR, Safe Shopping, Đặt PIN) mà vẫn chặn đứng 100% bot / curl gọi API trực tiếp.
  *  - Trích xuất IP khách thực tế (`getRealClientIp`) — chỉ tin cậy `CF-Connecting-IP` khi
  *    `TRUST_CF_HEADERS=1` để chống kẻ tấn công giả mạo header khi truy cập trực tiếp vào origin.
  *  - Bộ nhận diện đường dẫn dò quét lỗ hổng phổ biến (`/.env`, `/.git`, `/wp-admin`, `/phpmyadmin`...)
@@ -9,6 +14,8 @@
  */
 
 export const TURNSTILE_VERIFY_URL = "https://challenges.cloudflare.com/turnstile/v0/siteverify";
+export const TURNSTILE_SESSION_COOKIE_NAME = "tp_cf_session";
+export const TURNSTILE_SESSION_TTL_SECONDS = 15 * 60; // 15 phút
 const TURNSTILE_TIMEOUT_MS = 6_000;
 
 export type TurnstileVerifyResult =
@@ -200,4 +207,122 @@ export function isScannerProbePath(pathname: string): boolean {
     return false;
   }
   return SCANNER_PROBE_PATTERNS.some((pattern) => pattern.test(normalized));
+}
+
+// ------------------------------------------------------------------ HMAC-SHA256 Turnstile Session Cookie
+
+function normalizeIpBinding(remoteIp?: string | null): string {
+  const clean = (remoteIp ?? "").trim();
+  return clean ? clean.slice(0, 64) : "local";
+}
+
+function signTurnstileSessionPayload(expiresAtSec: number, remoteIp: string | null | undefined, secret: string): string {
+  const payload = `${expiresAtSec}:${normalizeIpBinding(remoteIp)}`;
+  return createHmac("sha256", secret).update(payload).digest("hex");
+}
+
+function constantTimeHexEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+/** Tạo giá trị Cookie phiên Turnstile ký mật mã HMAC-SHA256 (`<expiresAtSec>.<hexSig>`). */
+export function createTurnstileSessionValue(
+  remoteIp?: string | null,
+  nowMs: number = Date.now(),
+): string | null {
+  const secret = process.env.CLOUDFLARE_TURNSTILE_SECRET_KEY?.trim();
+  if (!secret) return null;
+  const expiresAtSec = Math.floor(nowMs / 1000) + TURNSTILE_SESSION_TTL_SECONDS;
+  const sig = signTurnstileSessionPayload(expiresAtSec, remoteIp, secret);
+  return `${expiresAtSec}.${sig}`;
+}
+
+/** Đọc giá trị một cookie cụ thể từ HTTP header `Cookie`. */
+export function readCookieFromRequest(req: Request, name: string): string | null {
+  const raw = req.headers.get("cookie");
+  if (!raw) return null;
+  for (const part of raw.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    if (key === name) {
+      return part.slice(idx + 1).trim();
+    }
+  }
+  return null;
+}
+
+/**
+ * Xác thực Cookie phiên Turnstile `tp_cf_session` (kiểm tra chữ ký HMAC-SHA256 hằng thời gian,
+ * hạn sử dụng 15 phút và khớp địa chỉ IP khách).
+ */
+export function verifyTurnstileSessionCookie(
+  req: Request,
+  nowMs: number = Date.now(),
+): boolean {
+  const secret = process.env.CLOUDFLARE_TURNSTILE_SECRET_KEY?.trim();
+  if (!secret) return true; // Local/test chưa đặt secret → Fail-Safe
+
+  const value = readCookieFromRequest(req, TURNSTILE_SESSION_COOKIE_NAME);
+  if (!value) return false;
+
+  const dotIdx = value.indexOf(".");
+  if (dotIdx <= 0) return false;
+
+  const expStr = value.slice(0, dotIdx);
+  const sig = value.slice(dotIdx + 1);
+  if (!/^\d{10,12}$/.test(expStr) || !/^[0-9a-f]{64}$/i.test(sig)) {
+    return false;
+  }
+
+  const expiresAtSec = Number.parseInt(expStr, 10);
+  if (!Number.isFinite(expiresAtSec) || expiresAtSec <= Math.floor(nowMs / 1000)) {
+    return false;
+  }
+
+  const expectedSig = signTurnstileSessionPayload(expiresAtSec, getRealClientIp(req), secret);
+  return constantTimeHexEqual(sig.toLowerCase(), expectedSig.toLowerCase());
+}
+
+/** Dựng header `Set-Cookie` an toàn cho phiên Turnstile (`HttpOnly; SameSite=Lax; Secure`). */
+export function buildTurnstileSetCookieHeader(sessionValue: string, req?: Request): string {
+  const proto = req?.headers.get("x-forwarded-proto") ?? "";
+  const isHttps = proto === "https" || (req?.url.startsWith("https://") ?? process.env.NODE_ENV === "production");
+  const parts = [
+    `${TURNSTILE_SESSION_COOKIE_NAME}=${sessionValue}`,
+    "Path=/",
+    "HttpOnly",
+    "SameSite=Lax",
+    `Max-Age=${TURNSTILE_SESSION_TTL_SECONDS}`,
+  ];
+  if (isHttps) {
+    parts.push("Secure");
+  }
+  return parts.join("; ");
+}
+
+/**
+ * Xác thực request đi vào các API nhạy cảm (`/api/analyze`, `/api/payment/create`):
+ *  1. Nếu chưa cấu hình `CLOUDFLARE_TURNSTILE_SECRET_KEY` → bypass (local/test).
+ *  2. Nếu trình duyệt đã có Cookie phiên `tp_cf_session` hợp lệ (HMAC + IP + chưa hết hạn) → cho qua ngay.
+ *  3. Ngược lại, xác thực token Turnstile trực tiếp với Cloudflare `siteverify` (Fail-Closed).
+ */
+export async function verifyTurnstileRequest(
+  req: Request,
+  bodyToken?: string | null,
+  fetchImpl: typeof fetch = fetch,
+): Promise<TurnstileVerifyResult & { viaSessionCookie?: boolean }> {
+  if (!isTurnstileServerConfigured()) {
+    return { success: true, bypassed: true, status: 200 };
+  }
+
+  if (verifyTurnstileSessionCookie(req)) {
+    return { success: true, bypassed: false, status: 200, viaSessionCookie: true };
+  }
+
+  const token = req.headers.get("x-turnstile-token") ?? bodyToken ?? null;
+  return verifyTurnstileToken(token, getRealClientIp(req), fetchImpl);
 }

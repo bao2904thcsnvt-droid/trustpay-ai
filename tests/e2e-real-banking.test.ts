@@ -17,7 +17,16 @@ import { POST as bankSyncPost, GET as bankSyncGet } from "../app/api/bank/sync/r
 import { POST as analyzePost } from "../app/api/analyze/route";
 import { GET as healthGet } from "../app/api/health/route";
 import { checkRateLimit, resetRateLimiter } from "../lib/security/rate-limit";
-import { getRealClientIp, isScannerProbePath, verifyTurnstileToken } from "../lib/cloudflare";
+import {
+  createTurnstileSessionValue,
+  getRealClientIp,
+  isScannerProbePath,
+  TURNSTILE_SESSION_COOKIE_NAME,
+  TURNSTILE_SESSION_TTL_SECONDS,
+  verifyTurnstileRequest,
+  verifyTurnstileSessionCookie,
+  verifyTurnstileToken,
+} from "../lib/cloudflare";
 import {
   computeDistanceMeters,
   createDecoyLinkedAccount,
@@ -857,6 +866,49 @@ async function main() {
         })) as typeof fetch;
       const okRes = await verifyTurnstileToken("valid-token-xyz", "1.2.3.4", validFetch);
       c.ok(okRes.success && !okRes.bypassed && okRes.status === 200, "Token hợp lệ → vượt qua xác minh HTTP 200");
+
+      // 4b. Cookie phiên Turnstile ký HMAC-SHA256 (15 phút, gắn chặt theo IP)
+      const nowMs = Date.now();
+      const sessionCookieVal = createTurnstileSessionValue("203.113.10.25", nowMs);
+      c.ok(Boolean(sessionCookieVal), "Tạo thành công giá trị Cookie phiên HMAC-SHA256");
+
+      const cookieReqSameIp = new Request("http://localhost:3000/api/analyze", {
+        headers: {
+          "x-forwarded-for": "203.113.10.25",
+          cookie: `${TURNSTILE_SESSION_COOKIE_NAME}=${sessionCookieVal}`,
+        },
+      });
+      c.ok(verifyTurnstileSessionCookie(cookieReqSameIp, nowMs + 10_000), "Cookie phiên hợp lệ cùng IP được chấp nhận");
+      const reqVerdict = await verifyTurnstileRequest(cookieReqSameIp);
+      c.ok(
+        reqVerdict.success && reqVerdict.viaSessionCookie === true,
+        "verifyTurnstileRequest duyệt ngay qua Cookie phiên 15 phút mà không cần lặp CAPTCHA",
+      );
+
+      // Giả mạo 1 ký tự chữ ký HMAC → bị từ chối
+      const tamperedVal = `${sessionCookieVal?.slice(0, -1)}${sessionCookieVal?.endsWith("a") ? "b" : "a"}`;
+      const tamperedReq = new Request("http://localhost:3000/api/analyze", {
+        headers: {
+          "x-forwarded-for": "203.113.10.25",
+          cookie: `${TURNSTILE_SESSION_COOKIE_NAME}=${tamperedVal}`,
+        },
+      });
+      c.ok(!verifyTurnstileSessionCookie(tamperedReq, nowMs + 10_000), "Từ chối Cookie bị sửa 1 ký tự chữ ký HMAC");
+
+      // Hết hạn sau 15 phút → bị từ chối
+      c.ok(
+        !verifyTurnstileSessionCookie(cookieReqSameIp, nowMs + (TURNSTILE_SESSION_TTL_SECONDS + 5) * 1000),
+        "Từ chối Cookie phiên đã hết hạn > 15 phút",
+      );
+
+      // Trộm Cookie sang IP khác → bị từ chối
+      const stolenIpReq = new Request("http://localhost:3000/api/analyze", {
+        headers: {
+          "x-forwarded-for": "198.51.100.99",
+          cookie: `${TURNSTILE_SESSION_COOKIE_NAME}=${sessionCookieVal}`,
+        },
+      });
+      c.ok(!verifyTurnstileSessionCookie(stolenIpReq, nowMs + 10_000), "Từ chối Cookie phiên bị đánh cắp sang IP khác");
 
       // 5. getRealClientIp — chỉ tin CF-Connecting-IP khi TRUST_CF_HEADERS=1
       const spoofedReq = new Request("http://localhost:3000/api/analyze", {

@@ -40,7 +40,7 @@ import {
 } from "@/lib/hub/paste-to-pay";
 import { useI18n } from "@/components/i18n/I18nProvider";
 import PayeeFields, { resolvePayeeDraft, type PayeeDraft } from "@/components/payments/PayeeFields";
-import TurnstileWidget, { isTurnstileClientEnabled } from "@/components/TurnstileWidget";
+import TurnstileWidget, { isTurnstileClientEnabled, isTurnstileSessionVerified } from "@/components/TurnstileWidget";
 
 interface DetectedBarcodeLike {
   rawValue: string;
@@ -235,8 +235,8 @@ export default function TransactionInputPanel({
       setErrorMsg(payeeStatus.message);
       return;
     }
-    if (isTurnstileClientEnabled() && !turnstileToken) {
-      setErrorMsg("Vui lòng hoàn tất xác minh chống bot Cloudflare Turnstile trước khi phân tích giao dịch.");
+    if (isTurnstileClientEnabled() && !isTurnstileSessionVerified() && !turnstileToken) {
+      setErrorMsg("Đang hoàn tất xác minh chống bot Cloudflare Turnstile — vui lòng chờ 1 giây hoặc bấm lại.");
       return;
     }
 

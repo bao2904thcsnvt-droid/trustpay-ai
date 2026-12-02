@@ -23,7 +23,7 @@ import {
 import { verifyEmvCrc } from "@/lib/qr/emvco";
 import { maskRecipientForDisplay } from "@/lib/security/pii-display";
 import { bucketAmount } from "@/lib/security/pii-masking";
-import { getRealClientIp, verifyTurnstileToken } from "@/lib/cloudflare";
+import { verifyTurnstileRequest } from "@/lib/cloudflare";
 
 /**
  * API thanh toán phía máy chủ: MoMo Payment Gateway v2 ("captureWallet", HMAC-SHA256 thật) với
@@ -213,10 +213,10 @@ export async function POST(request: Request) {
     return failure(400, "INVALID_JSON");
   }
 
-  const turnstileToken =
-    request.headers.get("x-turnstile-token") ??
-    (typeof parsed.turnstileToken === "string" ? parsed.turnstileToken : null);
-  const turnstileVerdict = await verifyTurnstileToken(turnstileToken, getRealClientIp(request));
+  const turnstileVerdict = await verifyTurnstileRequest(
+    request,
+    typeof parsed.turnstileToken === "string" ? parsed.turnstileToken : null,
+  );
   if (!turnstileVerdict.success) {
     return NextResponse.json(
       { ok: false, error: turnstileVerdict.error, message: turnstileVerdict.message },

@@ -81,6 +81,7 @@ import { endCallShield, featureStore, startCallShield } from "@/lib/features/fea
 import { applyCallShieldUplift, assessCallRisk, captionsRevealed } from "@/lib/call-shield/call-shield";
 import { buildQrOpsTicket, QR_DATA_TEXT, qrRecipientLabel } from "@/lib/qr/vietqr-inspector";
 import ThemeController from "@/components/theme/ThemeController";
+import { TurnstileSessionBootstrap } from "@/components/TurnstileWidget";
 import QuickTip from "@/components/guide/QuickTip";
 import UserGuideModal, { type GuideTopicIndex } from "@/components/guide/UserGuideModal";
 import BeginnerGuideModal, { type BeginnerGuideStep } from "@/components/UserGuideModal";
@@ -2913,6 +2914,7 @@ export default function TrustPayApp() {
   return (
     <div className="tp-shell flex min-h-screen flex-col overflow-x-clip bg-slate-50">
       <ThemeController />
+      {!embedMode && <TurnstileSessionBootstrap />}
 
       {/* Vòng 5 — nền video sợi quang cố định phía sau (không dùng trong iframe nhúng SDK). */}
       {!embedMode && (

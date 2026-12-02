@@ -34,7 +34,12 @@ import {
   redactJsonForPrompt,
 } from "@/lib/security/prompt-redaction";
 import { checkRateLimit } from "@/lib/security/rate-limit";
-import { getRealClientIp, verifyTurnstileToken } from "@/lib/cloudflare";
+import {
+  buildTurnstileSetCookieHeader,
+  createTurnstileSessionValue,
+  getRealClientIp,
+  verifyTurnstileRequest,
+} from "@/lib/cloudflare";
 
 /**
  * Telemetry vận hành trả qua HTTP header (KHÔNG chèn vào JSON hợp đồng):
@@ -502,17 +507,24 @@ export async function POST(request: Request) {
     };
   }
 
-  // Lớp chống bot Cloudflare Turnstile (Fail-Safe ở local/test khi chưa đặt key; Fail-Closed trên Production)
-  const turnstileToken =
-    request.headers.get("x-turnstile-token") ??
-    (typeof body.turnstileToken === "string" ? body.turnstileToken : null);
-  const turnstileVerdict = await verifyTurnstileToken(turnstileToken, getRealClientIp(request));
+  // Lớp chống bot Cloudflare Turnstile (Fail-Safe ở local/test; Fail-Closed trên Production qua Token hoặc Cookie phiên 15 phút)
+  const turnstileVerdict = await verifyTurnstileRequest(
+    request,
+    typeof body.turnstileToken === "string" ? body.turnstileToken : null,
+  );
   if (!turnstileVerdict.success) {
     return NextResponse.json(
       { error: turnstileVerdict.error, message: turnstileVerdict.message },
       { status: turnstileVerdict.status, headers: { "cache-control": "no-store" } },
     );
   }
+  const turnstileSetCookie =
+    !turnstileVerdict.bypassed && !turnstileVerdict.viaSessionCookie
+      ? (() => {
+          const val = createTurnstileSessionValue(getRealClientIp(request));
+          return val ? buildTurnstileSetCookieHeader(val, request) : null;
+        })()
+      : null;
 
   const commandText = body.commandText || "";
   const currentBudgets =
@@ -713,14 +725,20 @@ ${promptBaseline}`;
 
       return NextResponse.json(mergedResponse, {
         status: 200,
-        headers: buildTelemetryHeaders("bedrock", ocrMode, timings, startedAt),
+        headers: {
+          ...buildTelemetryHeaders("bedrock", ocrMode, timings, startedAt),
+          ...(turnstileSetCookie ? { "set-cookie": turnstileSetCookie } : {}),
+        },
       });
     }
 
     // Bedrock không trả JSON dùng được → kết quả là baseline của bộ luật (dự phòng).
     return NextResponse.json(fallbackBaseline, {
       status: 200,
-      headers: buildTelemetryHeaders("offline-heuristic", ocrMode, timings, startedAt, "invalid-json"),
+      headers: {
+        ...buildTelemetryHeaders("offline-heuristic", ocrMode, timings, startedAt, "invalid-json"),
+        ...(turnstileSetCookie ? { "set-cookie": turnstileSetCookie } : {}),
+      },
     });
   } catch (error) {
     const fallbackReason = classifyFallbackReason(error);
@@ -743,7 +761,10 @@ ${promptBaseline}`;
 
     return NextResponse.json(fallbackResponse, {
       status: 200,
-      headers: buildTelemetryHeaders("offline-heuristic", ocrMode, timings, startedAt, fallbackReason),
+      headers: {
+        ...buildTelemetryHeaders("offline-heuristic", ocrMode, timings, startedAt, fallbackReason),
+        ...(turnstileSetCookie ? { "set-cookie": turnstileSetCookie } : {}),
+      },
     });
   }
 }

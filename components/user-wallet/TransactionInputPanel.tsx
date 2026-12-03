@@ -41,6 +41,10 @@ import {
 import { useI18n } from "@/components/i18n/I18nProvider";
 import PayeeFields, { resolvePayeeDraft, type PayeeDraft } from "@/components/payments/PayeeFields";
 import TurnstileWidget, { isTurnstileClientEnabled, isTurnstileSessionVerified } from "@/components/TurnstileWidget";
+import {
+  evaluateBehavioralBiometrics,
+  type BehavioralBiometricsReport,
+} from "@/lib/security/behavioral-biometrics";
 
 interface DetectedBarcodeLike {
   rawValue: string;
@@ -80,6 +84,8 @@ export interface TransactionAnalysisMeta {
   payee?: PayeeDetails | null;
   /** Vòng 4: nội dung chuyển khoản gợi ý (Paste-to-Pay) khi lệnh điền sẵn chưa bị sửa. */
   memo?: string;
+  /** Tier-0: Báo cáo sinh trắc học hành vi (nhịp gõ, tỉ lệ dán, dấu hiệu bị thao túng/RAT). */
+  behavioralReport?: BehavioralBiometricsReport;
 }
 
 export interface TransactionInputPanelProps {
@@ -177,6 +183,20 @@ export default function TransactionInputPanel({
   const pasteFileRef = useRef<HTMLInputElement | null>(null);
   const submitRef = useRef<() => void>(() => {});
   const autoSubmittedRef = useRef(false);
+  // Tier-0: Telemetry sinh trắc học hành vi (chỉ lưu trong ref, 0 re-render khi gõ)
+  const behaviorRef = useRef<{
+    firstKeyAt: number | null;
+    lastKeyAt: number | null;
+    intervals: number[];
+    pastedChars: number;
+    backspaces: number;
+  }>({
+    firstKeyAt: null,
+    lastKeyAt: null,
+    intervals: [],
+    pastedChars: 0,
+    backspaces: 0,
+  });
 
   const handleSelectScenario = (scenario: DemoScenario) => {
     setCommandText(scenario.commandText);
@@ -263,12 +283,23 @@ export default function TransactionInputPanel({
         imageBase64 ? "IMAGE_EVIDENCE" : "CONTEXT_CHECK",
         { turnstileToken },
       );
+      const b = behaviorRef.current;
+      const behavioralReport = evaluateBehavioralBiometrics({
+        keystrokeIntervalsMs: b.intervals,
+        totalChars: trimmed.length,
+        pastedChars: b.pastedChars,
+        backspaceCount: b.backspaces,
+        fillDurationMs: b.firstKeyAt && b.lastKeyAt ? Math.max(0, b.lastKeyAt - b.firstKeyAt) : 0,
+        amountVnd: result.parsedAmount,
+      });
+
       onAnalysisComplete(result, {
         commandText: analysisCommand,
         imageBase64,
         trace,
         payee: readyPayee,
         ...(memo ? { memo } : {}),
+        behavioralReport,
       });
     } catch (err) {
       setErrorMsg(err instanceof Error ? t.transfer.errorServer(err.message) : t.transfer.errorGeneric);
@@ -345,6 +376,12 @@ export default function TransactionInputPanel({
       return;
     }
     const text = event.clipboardData?.getData("text/plain") ?? "";
+    if (text.length > 0) {
+      behaviorRef.current.pastedChars += text.length;
+      if (behaviorRef.current.firstKeyAt === null) {
+        behaviorRef.current.firstKeyAt = Date.now();
+      }
+    }
     if (!text.trim() || !looksLikePaymentMessage(parsePaymentMessage(text))) {
       return; // Dán bình thường.
     }
@@ -596,6 +633,16 @@ export default function TransactionInputPanel({
             }}
             onPaste={handleClipboardPaste}
             onKeyDown={(e) => {
+              const now = Date.now();
+              const b = behaviorRef.current;
+              if (b.firstKeyAt === null) b.firstKeyAt = now;
+              if (b.lastKeyAt !== null && b.intervals.length < 120) {
+                b.intervals.push(now - b.lastKeyAt);
+              }
+              b.lastKeyAt = now;
+              if (e.key === "Backspace" || e.key === "Delete") {
+                b.backspaces += 1;
+              }
               if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
                 e.preventDefault();
                 void handleSubmit();

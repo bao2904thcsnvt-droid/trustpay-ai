@@ -26,6 +26,7 @@ import { useHubState } from "@/lib/hub/hub-store";
 import { useWalletState } from "@/lib/wallet/wallet-store";
 import { useAuditState, verifyChainSync } from "@/lib/audit-chain";
 import { sha256HexSync } from "@/lib/crypto/sha256";
+import { buildC05EvidencePack, renderC05PrintableHtml } from "@/lib/security/c05-evidence-pack";
 import {
   BIOMETRIC_DAILY_CUMULATIVE_THRESHOLD_VND,
   BIOMETRIC_SINGLE_TXN_THRESHOLD_VND,
@@ -204,6 +205,28 @@ export default function SocLiveDashboardPage() {
     URL.revokeObjectURL(url);
   };
 
+  const handlePrintC05EvidencePdf = () => {
+    const pack = buildC05EvidencePack({
+      suspectedBank: activeInst?.shortName ?? activeBank?.institutionCode ?? "Ngân hàng liên quan",
+      suspectedAccount: activeBank?.accountNumber ?? "Chưa xác định",
+      suspectedHolder: activeBank?.holderName ?? "Chủ tài khoản TrustPay AI",
+      amountVnd: latestSos?.amountVnd ?? 0,
+      incidentSummary: latestSos
+        ? `${latestSos.title} — ${latestSos.detail}`
+        : `Trích xuất toàn bộ nhật ký kiểm toán an ninh SOC (${soc.events.length} sự kiện) phục vụ đối soát ngân hàng / tố giác tội phạm.`,
+      gps: latestSos?.gps ?? soc.lastKnownGps,
+      deviceId: soc.trustedDevice.deviceId,
+      socEvents: soc.events,
+    });
+    const html = renderC05PrintableHtml(pack);
+    const win = window.open("", "_blank", "noopener,noreferrer");
+    if (win) {
+      win.document.write(html);
+      win.document.close();
+      win.focus();
+    }
+  };
+
   return (
     <div className="min-h-screen bg-[#090D16] text-[#F8FAFC]">
       {/* Thanh tiêu đề SOC */}
@@ -230,7 +253,15 @@ export default function SocLiveDashboardPage() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handlePrintC05EvidencePdf}
+              className="inline-flex min-h-10 cursor-pointer items-center gap-1.5 rounded-xl border border-[rgba(244,63,94,0.45)] bg-[rgba(225,29,72,0.18)] px-3 py-2 text-xs font-extrabold text-[#FDA4AF] transition-colors hover:bg-[rgba(225,29,72,0.3)]"
+            >
+              <ShieldAlert className="h-3.5 w-3.5" />
+              <span>Hồ sơ Tố giác C05 (PDF)</span>
+            </button>
             <button
               type="button"
               onClick={handleDownloadAuditCertificate}

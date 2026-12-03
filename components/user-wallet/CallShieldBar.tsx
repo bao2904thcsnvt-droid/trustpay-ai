@@ -1,7 +1,7 @@
 "use client";
 
-import { Fragment, useEffect, useRef, useState } from "react";
-import { Mic, PhoneCall, PhoneOff, ShieldCheck, ShieldAlert } from "lucide-react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { Mic, MicOff, PhoneCall, PhoneOff, ShieldCheck, ShieldAlert, Radio } from "lucide-react";
 import type { AppLanguage } from "@/types/trustpay";
 import {
   assessCallRisk,
@@ -10,8 +10,29 @@ import {
   captionsRevealed,
   detectCallKeywords,
 } from "@/lib/call-shield/call-shield";
+import { analyzeLiveVoiceTranscript } from "@/lib/security/tier0-defense-engine";
+import { appendSocEvent } from "@/lib/security/soc-store";
 import { useFeatureState } from "@/lib/features/feature-store";
 import { useI18n } from "@/components/i18n/I18nProvider";
+
+interface SpeechRecognitionResultLike {
+  0?: { transcript?: string };
+  isFinal?: boolean;
+}
+interface SpeechRecognitionEventLike {
+  results: ArrayLike<SpeechRecognitionResultLike>;
+}
+interface SpeechRecognitionInstanceLike {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  onresult: ((ev: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((ev: { error?: string }) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
+type SpeechRecognitionCtorLike = new () => SpeechRecognitionInstanceLike;
 
 export interface CallShieldBarProps {
   onStart: () => void;
@@ -62,6 +83,99 @@ export default function CallShieldBar({ onStart, onEnd, highlighted = false }: C
   // Không đọc đồng hồ khi render (Cache Components prerender) — chỉ cập nhật từ timer phía trình duyệt.
   const [now, setNow] = useState(0);
   const listRef = useRef<HTMLOListElement | null>(null);
+  // Tier-0: Live Microphone Voice Scam Radar (Web Speech API — chạy hoàn toàn trên thiết bị)
+  const [liveMicActive, setLiveMicActive] = useState(false);
+  const [liveTranscript, setLiveTranscript] = useState("");
+  const [liveMicError, setLiveMicError] = useState<string | null>(null);
+  const recognitionRef = useRef<SpeechRecognitionInstanceLike | null>(null);
+  const loggedVoiceAlertRef = useRef(false);
+
+  const liveVoiceReport = useMemo(() => analyzeLiveVoiceTranscript(liveTranscript), [liveTranscript]);
+
+  const stopLiveMic = () => {
+    try {
+      recognitionRef.current?.stop();
+    } catch {
+      // ignore stop errors
+    }
+    recognitionRef.current = null;
+    setLiveMicActive(false);
+  };
+
+  const startLiveMic = () => {
+    setLiveMicError(null);
+    loggedVoiceAlertRef.current = false;
+    const win = window as unknown as {
+      SpeechRecognition?: SpeechRecognitionCtorLike;
+      webkitSpeechRecognition?: SpeechRecognitionCtorLike;
+    };
+    const Ctor = win.SpeechRecognition ?? win.webkitSpeechRecognition;
+    if (!Ctor) {
+      setLiveMicError(
+        "Trình duyệt này chưa hỗ trợ Web Speech API (khuyên dùng Chrome/Edge Android hoặc Desktop). Bạn vẫn có thể gõ nhanh lời kẻ gọi bên dưới để Radar AI phân tích ngay.",
+      );
+      setLiveMicActive(true);
+      return;
+    }
+    try {
+      const rec = new Ctor();
+      rec.lang = lang === "en" ? "en-US" : "vi-VN";
+      rec.continuous = true;
+      rec.interimResults = true;
+      rec.onresult = (ev) => {
+        let joined = "";
+        for (let i = 0; i < ev.results.length; i += 1) {
+          const piece = ev.results[i]?.[0]?.transcript ?? "";
+          if (piece) joined += `${piece} `;
+        }
+        setLiveTranscript(joined.trim());
+      };
+      rec.onerror = (ev) => {
+        if (ev.error === "not-allowed") {
+          setLiveMicError("Chưa cấp quyền Micro. Hãy cho phép Micro hoặc nhập nội dung cuộc gọi để quét.");
+        }
+        setLiveMicActive(false);
+      };
+      rec.onend = () => {
+        setLiveMicActive(false);
+      };
+      rec.start();
+      recognitionRef.current = rec;
+      setLiveMicActive(true);
+    } catch {
+      setLiveMicError("Không thể khởi chạy Micro trực tiếp trên thiết bị này.");
+      setLiveMicActive(false);
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      try {
+        recognitionRef.current?.stop();
+      } catch {
+        // ignore cleanup error
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (liveVoiceReport.riskLevel === "HIGH" && !loggedVoiceAlertRef.current) {
+      loggedVoiceAlertRef.current = true;
+      if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
+        try {
+          navigator.vibrate([300, 120, 300, 120, 400]);
+        } catch {
+          // ignore vibration unsupported
+        }
+      }
+      appendSocEvent({
+        kind: "VOICE_SCAM_ALERT",
+        severity: "CRITICAL",
+        title: `Live Voice Scam Radar: Phát hiện kịch bản lừa đảo (${liveVoiceReport.riskScore}/100)`,
+        detail: `${liveVoiceReport.categories.join(" · ")} | Từ khóa: ${liveVoiceReport.matchedPhrases.slice(0, 5).join(", ")}`,
+      });
+    }
+  }, [liveVoiceReport]);
 
   const active = callShield.active && callShield.startedAt !== null;
   const startedAtMs = callShield.startedAt ? Date.parse(callShield.startedAt) : Number.NaN;
@@ -112,19 +226,102 @@ export default function CallShieldBar({ onStart, onEnd, highlighted = false }: C
             {active ? `${t.call.elapsed(formatElapsed(elapsed))} • ${t.call.risk(risk.score)}` : t.call.normalDesc}
           </p>
         </div>
-        <button
-          type="button"
-          onClick={active ? onEnd : onStart}
-          className={`inline-flex min-h-11 w-full cursor-pointer items-center justify-center gap-2 rounded-2xl px-4 py-2.5 text-xs font-bold transition-all sm:w-auto ${
-            active
-              ? "bg-slate-900 text-white hover:bg-slate-800"
-              : "border border-rose-200 bg-white text-rose-700 hover:bg-rose-50"
+        <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+          <button
+            type="button"
+            onClick={liveMicActive ? stopLiveMic : startLiveMic}
+            className={`inline-flex min-h-11 flex-1 cursor-pointer items-center justify-center gap-2 rounded-2xl px-3.5 py-2.5 text-xs font-bold transition-all sm:flex-initial ${
+              liveMicActive
+                ? "bg-rose-600 text-white shadow-sm hover:bg-rose-700"
+                : "border border-indigo-200 bg-indigo-50/70 text-indigo-700 hover:bg-indigo-100"
+            }`}
+          >
+            {liveMicActive ? <MicOff className="h-4 w-4" /> : <Radio className="h-4 w-4" />}
+            {liveMicActive ? "Tắt Radar Micro" : "Radar Giọng nói (Micro)"}
+          </button>
+          <button
+            type="button"
+            onClick={active ? onEnd : onStart}
+            className={`inline-flex min-h-11 flex-1 cursor-pointer items-center justify-center gap-2 rounded-2xl px-4 py-2.5 text-xs font-bold transition-all sm:flex-initial ${
+              active
+                ? "bg-slate-900 text-white hover:bg-slate-800"
+                : "border border-rose-200 bg-white text-rose-700 hover:bg-rose-50"
+            }`}
+          >
+            {active ? <PhoneOff className="h-4 w-4" /> : <PhoneCall className="h-4 w-4" />}
+            {active ? t.call.end : t.call.start}
+          </button>
+        </div>
+      </div>
+
+      {(liveMicActive || liveTranscript.trim().length > 0) && (
+        <div
+          className={`mt-3 space-y-2.5 rounded-2xl border p-3.5 ${
+            liveVoiceReport.riskLevel === "HIGH"
+              ? "border-rose-400 bg-rose-50"
+              : liveVoiceReport.riskLevel === "MEDIUM"
+                ? "border-amber-300 bg-amber-50/80"
+                : "border-indigo-200 bg-indigo-50/40"
           }`}
         >
-          {active ? <PhoneOff className="h-4 w-4" /> : <PhoneCall className="h-4 w-4" />}
-          {active ? t.call.end : t.call.start}
-        </button>
-      </div>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="flex items-center gap-1.5 text-[11px] font-bold tracking-wide text-slate-900 uppercase">
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  liveMicActive ? "animate-ping bg-rose-500" : "bg-indigo-500"
+                }`}
+              />
+              Tier-0 Live Voice Scam Radar (Phân tích trực tiếp tại thiết bị)
+            </p>
+            <span
+              className={`rounded-full px-2.5 py-0.5 font-mono text-[11px] font-bold ${
+                liveVoiceReport.riskLevel === "HIGH"
+                  ? "bg-rose-600 text-white"
+                  : liveVoiceReport.riskLevel === "MEDIUM"
+                    ? "bg-amber-600 text-white"
+                    : "bg-emerald-600 text-white"
+              }`}
+            >
+              Rủi ro: {liveVoiceReport.riskScore}/100 ({liveVoiceReport.riskLevel})
+            </span>
+          </div>
+
+          {liveMicError && <p className="text-[11px] font-medium text-amber-800">{liveMicError}</p>}
+
+          <textarea
+            value={liveTranscript}
+            onChange={(e) => setLiveTranscript(e.target.value)}
+            rows={2}
+            placeholder="Bật loa ngoài cuộc gọi để Micro tự nghe, hoặc gõ nhanh câu nói nghi ngờ (vd: 'Công an yêu cầu cài VNeID và chuyển tiền vào tài khoản tạm giữ')..."
+            className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-indigo-400 focus:outline-none"
+          />
+
+          {liveVoiceReport.categories.length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {liveVoiceReport.categories.map((cat) => (
+                <span
+                  key={cat}
+                  className="rounded-full bg-rose-100 px-2.5 py-0.5 text-[10px] font-bold text-rose-800"
+                >
+                  {cat}
+                </span>
+              ))}
+            </div>
+          )}
+
+          <p
+            className={`rounded-xl px-3 py-2 text-xs font-semibold ${
+              liveVoiceReport.riskLevel === "HIGH"
+                ? "bg-rose-600 text-white"
+                : liveVoiceReport.riskLevel === "MEDIUM"
+                  ? "bg-amber-100 text-amber-950"
+                  : "bg-white text-slate-700"
+            }`}
+          >
+            {liveVoiceReport.urgentAction}
+          </p>
+        </div>
+      )}
 
       {active && (
         <div className="mt-4 space-y-3">

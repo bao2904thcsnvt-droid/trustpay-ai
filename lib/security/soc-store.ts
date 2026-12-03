@@ -33,6 +33,11 @@ export type SocEventKind =
   | "PANIC_LOCK"
   | "ANTI_RAT_ALERT"
   | "DEVICE_BINDING"
+  | "VOICE_SCAM_ALERT"
+  | "PHISHING_BLOCKED"
+  | "BEHAVIORAL_ANOMALY"
+  | "REMOTE_GUARDIAN"
+  | "CLOUD_SYNC"
   | "GEOFENCE_ALERT"
   | "CURFEW_LOCK"
   | "QR_BLOCKED"
@@ -48,6 +53,33 @@ export interface TrustedDeviceState {
   label: string;
   credentialId: string | null;
   boundAt: string | null;
+}
+
+export interface SeniorShieldConfig {
+  enabled: boolean;
+  /** Hạn mức trần cho người nhận lần đầu khi bật Senior Shield (mặc định 5.000.000đ). */
+  maxStrangerTransferVnd: number;
+  /** Đọc to cảnh báo bằng giọng nói tiếng Việt (Web Speech Synthesis). */
+  voiceGuidanceEnabled: boolean;
+  /** Phóng to chữ và nút bấm quan trọng cho người lớn tuổi. */
+  largeUiText: boolean;
+}
+
+export interface RemoteGuardianConfig {
+  enabled: boolean;
+  guardianName: string;
+  contactHint: string;
+  notifyOnHighRisk: boolean;
+  notifyOnPanicOrDuress: boolean;
+  lastAlertAt: string | null;
+}
+
+export interface CloudSyncState {
+  /** Mã Két Đồng Bộ đa thiết bị (>= 8 ký tự, chỉ gửi bản băm SHA-256 lên đám mây). */
+  syncCode: string | null;
+  lastSyncedAt: string | null;
+  mode: "cloud-redis" | "local-only";
+  pushAlertsEnabled: boolean;
 }
 
 export interface GpsCoordinates {
@@ -102,6 +134,12 @@ export interface SocState {
   panicLockReason: string | null;
   /** Định danh thiết bị phần cứng tin cậy (Hardware Device Binding & WebAuthn Passkey). */
   trustedDevice: TrustedDeviceState;
+  /** Chế độ Bảo vệ Người cao tuổi (Senior Shield) — khóa hạn mức người lạ + đọc giọng nói tiếng Việt. */
+  seniorShield: SeniorShieldConfig;
+  /** Cấu hình Người giám hộ từ xa (Telegram Bot / Webhook OTP). */
+  remoteGuardian: RemoteGuardianConfig;
+  /** Trạng thái Đồng bộ Đám mây Đa thiết bị & Thông báo Đẩy (Upstash Redis + Push). */
+  cloudSync: CloudSyncState;
   /** Nhật ký sự kiện bảo mật thật theo thời gian thực (mới nhất đứng đầu). */
   events: SocSecurityEvent[];
 }
@@ -136,6 +174,26 @@ export function createDefaultSocState(): SocState {
       label: "Thiết bị mới chưa xác thực",
       credentialId: null,
       boundAt: null,
+    },
+    seniorShield: {
+      enabled: false,
+      maxStrangerTransferVnd: 5_000_000,
+      voiceGuidanceEnabled: true,
+      largeUiText: true,
+    },
+    remoteGuardian: {
+      enabled: true,
+      guardianName: "Người thân Giám hộ",
+      contactHint: "Telegram Bot / Webhook",
+      notifyOnHighRisk: true,
+      notifyOnPanicOrDuress: true,
+      lastAlertAt: null,
+    },
+    cloudSync: {
+      syncCode: null,
+      lastSyncedAt: null,
+      mode: "local-only",
+      pushAlertsEnabled: false,
     },
     events: [],
   };
@@ -191,6 +249,11 @@ const VALID_KINDS: readonly SocEventKind[] = [
   "PANIC_LOCK",
   "ANTI_RAT_ALERT",
   "DEVICE_BINDING",
+  "VOICE_SCAM_ALERT",
+  "PHISHING_BLOCKED",
+  "BEHAVIORAL_ANOMALY",
+  "REMOTE_GUARDIAN",
+  "CLOUD_SYNC",
   "GEOFENCE_ALERT",
   "CURFEW_LOCK",
   "QR_BLOCKED",
@@ -266,6 +329,52 @@ export function sanitizeSocState(raw: unknown): SocState {
       }
     : defaults.trustedDevice;
 
+  const rawSenior = asRecord(rec.seniorShield);
+  const seniorShield: SeniorShieldConfig = rawSenior
+    ? {
+        enabled: rawSenior.enabled === true,
+        maxStrangerTransferVnd:
+          typeof rawSenior.maxStrangerTransferVnd === "number" &&
+          Number.isFinite(rawSenior.maxStrangerTransferVnd) &&
+          rawSenior.maxStrangerTransferVnd >= 500_000
+            ? Math.min(50_000_000, Math.round(rawSenior.maxStrangerTransferVnd))
+            : 5_000_000,
+        voiceGuidanceEnabled: rawSenior.voiceGuidanceEnabled !== false,
+        largeUiText: rawSenior.largeUiText !== false,
+      }
+    : defaults.seniorShield;
+
+  const rawGuardian = asRecord(rec.remoteGuardian);
+  const remoteGuardian: RemoteGuardianConfig = rawGuardian
+    ? {
+        enabled: rawGuardian.enabled !== false,
+        guardianName:
+          typeof rawGuardian.guardianName === "string" && rawGuardian.guardianName.trim()
+            ? rawGuardian.guardianName.trim().slice(0, 60)
+            : "Người thân Giám hộ",
+        contactHint:
+          typeof rawGuardian.contactHint === "string" && rawGuardian.contactHint.trim()
+            ? rawGuardian.contactHint.trim().slice(0, 80)
+            : "Telegram Bot / Webhook",
+        notifyOnHighRisk: rawGuardian.notifyOnHighRisk !== false,
+        notifyOnPanicOrDuress: rawGuardian.notifyOnPanicOrDuress !== false,
+        lastAlertAt: typeof rawGuardian.lastAlertAt === "string" ? rawGuardian.lastAlertAt.slice(0, 40) : null,
+      }
+    : defaults.remoteGuardian;
+
+  const rawCloud = asRecord(rec.cloudSync);
+  const cloudSync: CloudSyncState = rawCloud
+    ? {
+        syncCode:
+          typeof rawCloud.syncCode === "string" && rawCloud.syncCode.trim().length >= 8
+            ? rawCloud.syncCode.trim().slice(0, 48)
+            : null,
+        lastSyncedAt: typeof rawCloud.lastSyncedAt === "string" ? rawCloud.lastSyncedAt.slice(0, 40) : null,
+        mode: rawCloud.mode === "cloud-redis" ? "cloud-redis" : "local-only",
+        pushAlertsEnabled: rawCloud.pushAlertsEnabled === true,
+      }
+    : defaults.cloudSync;
+
   return {
     schemaVersion: 1,
     duressPinHash,
@@ -282,6 +391,9 @@ export function sanitizeSocState(raw: unknown): SocState {
     panicLockedAt: typeof rec.panicLockedAt === "string" ? rec.panicLockedAt.slice(0, 40) : null,
     panicLockReason: typeof rec.panicLockReason === "string" ? rec.panicLockReason.slice(0, 180) : null,
     trustedDevice,
+    seniorShield,
+    remoteGuardian,
+    cloudSync,
     events,
   };
 }
@@ -720,5 +832,99 @@ export function unbindTrustedDevice(): void {
     title: "Đã gỡ định danh Thiết bị Tin cậy",
     detail: "Thiết bị hiện tại trở về trạng thái chưa xác thực; giao dịch lớn sẽ yêu cầu định danh lại.",
     deviceInfo: readDeviceFingerprintSummary(),
+  });
+}
+
+// ------------------------------------------------------------------ Tier-0: Senior Shield, Remote Guardian & Cloud Sync
+
+export function setSeniorShieldConfig(patch: Partial<SeniorShieldConfig>): void {
+  const nowIso = new Date().toISOString();
+  socStore.setState((prev) => ({
+    ...prev,
+    seniorShield: {
+      ...prev.seniorShield,
+      ...patch,
+      maxStrangerTransferVnd:
+        typeof patch.maxStrangerTransferVnd === "number" && Number.isFinite(patch.maxStrangerTransferVnd)
+          ? Math.max(500_000, Math.min(50_000_000, Math.round(patch.maxStrangerTransferVnd)))
+          : prev.seniorShield.maxStrangerTransferVnd,
+    },
+  }));
+  if (typeof patch.enabled === "boolean") {
+    appendSocEvent({
+      timestamp: nowIso,
+      kind: "REMOTE_GUARDIAN",
+      severity: "INFO",
+      title: patch.enabled
+        ? "Đã bật Chế độ Bảo vệ Người cao tuổi (Senior Shield)"
+        : "Đã tắt Chế độ Bảo vệ Người cao tuổi (Senior Shield)",
+      detail: patch.enabled
+        ? "Khóa cứng chuyển tiền cho người nhận lần đầu vượt ngưỡng Senior Shield và bật hướng dẫn giọng nói tiếng Việt."
+        : "Trở về chế độ tiêu chuẩn.",
+    });
+  }
+}
+
+export function setRemoteGuardianConfig(patch: Partial<RemoteGuardianConfig>): void {
+  socStore.setState((prev) => ({
+    ...prev,
+    remoteGuardian: {
+      ...prev.remoteGuardian,
+      ...patch,
+    },
+  }));
+}
+
+export function setCloudSyncState(patch: Partial<CloudSyncState>): void {
+  socStore.setState((prev) => ({
+    ...prev,
+    cloudSync: {
+      ...prev.cloudSync,
+      ...patch,
+    },
+  }));
+}
+
+export interface CloudSecurityEnvelope {
+  panicLocked: boolean;
+  panicLockedAt: string | null;
+  panicLockReason: string | null;
+  seniorShield: SeniorShieldConfig;
+  events: SocSecurityEvent[];
+  updatedAt: string;
+}
+
+/** Trộn bản ghi bảo mật từ đám mây (Cross-Device Sync): nếu thiết bị khác bật Panic Lock → thiết bị này khóa tức thì! */
+export function applyCloudSecurityEnvelope(envelope: CloudSecurityEnvelope, mode: "cloud-redis" | "local-only"): void {
+  socStore.setState((prev) => {
+    const seen = new Set(prev.events.map((e) => e.id));
+    const mergedEvents = [
+      ...prev.events,
+      ...envelope.events.filter((e) => !seen.has(e.id)),
+    ]
+      .sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp))
+      .slice(0, MAX_SOC_EVENTS);
+
+    // Ưu tiên đồng bộ trạng thái Panic Lock mới hơn từ đám mây
+    const remotePanicNewer =
+      envelope.panicLocked &&
+      (!prev.panicLocked ||
+        (envelope.panicLockedAt && (!prev.panicLockedAt || envelope.panicLockedAt > prev.panicLockedAt)));
+
+    return {
+      ...prev,
+      panicLocked: remotePanicNewer ? true : prev.panicLocked,
+      panicLockedAt: remotePanicNewer ? envelope.panicLockedAt : prev.panicLockedAt,
+      panicLockReason: remotePanicNewer
+        ? envelope.panicLockReason ?? "Đồng bộ Khóa khẩn cấp (Panic Lock) từ thiết bị khác qua Đám mây."
+        : prev.panicLockReason,
+      seniorShield: envelope.seniorShield ?? prev.seniorShield,
+      cloudSync: {
+        ...prev.cloudSync,
+        lastSyncedAt: envelope.updatedAt,
+        mode,
+      },
+      events: mergedEvents,
+    };
   });
 }

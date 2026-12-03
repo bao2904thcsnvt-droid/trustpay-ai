@@ -16,6 +16,16 @@
 import { POST as bankSyncPost, GET as bankSyncGet } from "../app/api/bank/sync/route";
 import { POST as analyzePost } from "../app/api/analyze/route";
 import { GET as healthGet } from "../app/api/health/route";
+import { POST as guardianAlertPost, PUT as guardianAlertPut, GET as guardianAlertGet } from "../app/api/security/guardian-alert/route";
+import { POST as cloudSyncPost, GET as cloudSyncGet } from "../app/api/security/cloud-sync/route";
+import {
+  analyzeBillImageForensics,
+  analyzeLiveVoiceTranscript,
+  inspectSuspiciousUrlOrApk,
+} from "../lib/security/tier0-defense-engine";
+import { evaluateBehavioralBiometrics } from "../lib/security/behavioral-biometrics";
+import { buildC05EvidencePack, renderC05PrintableHtml } from "../lib/security/c05-evidence-pack";
+import { applyCloudSecurityEnvelope, setSeniorShieldConfig } from "../lib/security/soc-store";
 import { checkRateLimit, resetRateLimiter } from "../lib/security/rate-limit";
 import {
   createTurnstileSessionValue,
@@ -1124,6 +1134,227 @@ async function main() {
 
     releasePanicLock();
     c.ok(!socStore.getSnapshot().panicLocked, "Gỡ đóng băng thành công sau khi xác thực chính chủ");
+    socStore.reset();
+  });
+
+  await runCase("E2E-15", "Gói 1 Tier-0: Live Voice Scam Radar, Phishing/Typosquatting/APK Inspector & Fake Bill Forensics", async (c) => {
+    // 1. Live Voice Scam Radar
+    const safeVoice = analyzeLiveVoiceTranscript("Chiều nay mấy giờ về ăn cơm với gia đình?");
+    c.eq(safeVoice.riskLevel, "LOW", "Cuộc gọi gia đình bình thường → Rủi ro THẤP");
+
+    const scamVoice = analyzeLiveVoiceTranscript(
+      "Tôi là cán bộ công an điều tra, yêu cầu anh cài app VNeID qua file apk và chuyển ngay tiền vào tài khoản tạm giữ, giữ bí mật tuyệt đối không được nói với ai!",
+    );
+    c.eq(scamVoice.riskLevel, "HIGH", "Cuộc gọi giả Công an + VNeID APK + ép giữ bí mật → Rủi ro CAO");
+    c.ok(scamVoice.riskScore >= 80, `Điểm rủi ro giọng nói >= 80 (thực tế=${scamVoice.riskScore})`);
+    c.ok(scamVoice.categories.length >= 3, "Nhận diện từ 3 nhóm kịch bản lừa đảo trở lên");
+
+    // 2. Phishing URL & Typosquatting & Fake APK Inspector
+    const officialVcb = inspectSuspiciousUrlOrApk("https://vietcombank.com.vn");
+    c.eq(officialVcb.verdict, "OFFICIAL_SAFE", "Tên miền chính thức Vietcombank được xác thực an toàn");
+    c.eq(officialVcb.riskScore, 0, "Tên miền ngân hàng chính thức có điểm rủi ro = 0");
+
+    const fakeApk = inspectSuspiciousUrlOrApk("http://vneid-congan.xyz/download/vneid-cap2.apk");
+    c.eq(fakeApk.verdict, "DANGEROUS_PHISHING", "Chặn liên kết tải tệp VNeID .apk giả mạo");
+    c.ok(fakeApk.riskScore >= 90, `Điểm nguy hiểm link .apk >= 90 (thực tế=${fakeApk.riskScore})`);
+
+    const typosquat = inspectSuspiciousUrlOrApk("https://vietcombamk.com.vn/login-otp");
+    c.eq(typosquat.riskLevel, "HIGH", "Phát hiện Typosquatting 'vietcombamk' lệch 1 ký tự so với Vietcombank");
+    c.eq(typosquat.matchedOfficialBrand, "Vietcombank", "Xác định đúng thương hiệu bị mạo danh là Vietcombank");
+
+    // 3. Fake Bill Forensics (Metadata Photoshop / Canva detection)
+    const cleanBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const cleanBill = analyzeBillImageForensics({
+      fileName: "IMG_20261203_180000.png",
+      mimeType: "image/png",
+      byteSize: 240_000,
+      sampleBytes: cleanBytes,
+      width: 1080,
+      height: 2340,
+    });
+    c.eq(cleanBill.verdict, "AUTHENTIC_LIKELY", "Ảnh chụp màn hình chuẩn tỉ lệ 9:19.5 không chứa chữ ký Photoshop → AUTHENTIC_LIKELY");
+
+    const photoshopBytes = new TextEncoder().encode("...EXIF Adobe Photoshop 2026 8BIM edited receipt...");
+    const fakeBill = analyzeBillImageForensics({
+      fileName: "bill-gia-vietcombank.jpg",
+      mimeType: "image/jpeg",
+      byteSize: 18_000,
+      sampleBytes: photoshopBytes,
+      width: 800,
+      height: 600,
+      noteText: "Tôi chuyển nhầm tiền đang bị treo lệnh, hoàn lại gấp giúp tôi",
+    });
+    c.eq(fakeBill.verdict, "HIGH_FORGERY_RISK", "Phát hiện bill chứa metadata Adobe Photoshop + kịch bản chuyển nhầm → HIGH_FORGERY_RISK");
+    c.ok(fakeBill.detectedEditors.includes("Adobe Photoshop"), "Chỉ đích danh phần mềm chỉnh sửa Adobe Photoshop");
+  });
+
+  await runCase("E2E-16", "Gói 2 Tier-0: Senior Shield & Remote Guardian Telegram/Webhook OTP API", async (c) => {
+    socStore.reset();
+    setSeniorShieldConfig({ enabled: true, maxStrangerTransferVnd: 5_000_000, voiceGuidanceEnabled: true });
+    const snap = socStore.getSnapshot();
+    c.ok(snap.seniorShield.enabled, "Bật thành công Chế độ Bảo vệ Người cao tuổi (Senior Shield)");
+    c.eq(snap.seniorShield.maxStrangerTransferVnd, 5_000_000, "Lưu đúng hạn mức người lạ 5.000.000đ");
+
+    const statusRes = await guardianAlertGet();
+    c.eq(statusRes.status, 200, "GET /api/security/guardian-alert trả HTTP 200");
+
+    const sessionId = `E2E-GRD-${Date.now()}`;
+    const postRes = await guardianAlertPost(
+      new Request("http://localhost:3000/api/security/guardian-alert", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          eventType: "SENIOR_SHIELD_APPROVAL",
+          sessionId,
+          guardianName: "Con trai Minh",
+          amountVnd: 15_000_000,
+          recipient: "STK người nhận lần đầu",
+          reason: "Vượt hạn mức Senior Shield 5.000.000đ",
+        }),
+      }),
+    );
+    c.eq(postRes.status, 200, "POST /api/security/guardian-alert tạo mã duyệt 6 số thành công");
+    const postBody = (await postRes.json()) as { ok: boolean; previewOtp?: string | null };
+    c.ok(postBody.ok, "Phản hồi ok=true");
+    c.ok(typeof postBody.previewOtp === "string" && /^\d{6}$/.test(postBody.previewOtp), "Sinh mã OTP duyệt 6 chữ số hợp lệ");
+
+    // Thử sai mã → HTTP 403
+    const wrongRes = await guardianAlertPut(
+      new Request("http://localhost:3000/api/security/guardian-alert", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ sessionId, otp: "000000" }),
+      }),
+    );
+    c.eq(wrongRes.status, 403, "Từ chối HTTP 403 khi nhập sai mã OTP Người giám hộ");
+
+    // Nhập đúng mã → HTTP 200
+    const rightRes = await guardianAlertPut(
+      new Request("http://localhost:3000/api/security/guardian-alert", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ sessionId, otp: postBody.previewOtp }),
+      }),
+    );
+    c.eq(rightRes.status, 200, "Chấp nhận HTTP 200 khi nhập đúng mã OTP Người giám hộ");
+
+    // Dùng lại mã OTP đã tiêu thụ → HTTP 403 (One-Time Password)
+    const replayRes = await guardianAlertPut(
+      new Request("http://localhost:3000/api/security/guardian-alert", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ sessionId, otp: postBody.previewOtp }),
+      }),
+    );
+    c.eq(replayRes.status, 403, "Chống phát lại OTP: mã chỉ dùng đúng 1 lần duy nhất");
+    socStore.reset();
+  });
+
+  await runCase("E2E-17", "Gói 3 Tier-0: Behavioral Biometrics & Hồ sơ Tố giác C05 (PDF + SHA-256)", async (c) => {
+    // 1. Nhịp gõ người thật tự nhiên
+    const humanBehavior = evaluateBehavioralBiometrics({
+      keystrokeIntervalsMs: [120, 185, 95, 240, 150, 110, 210, 130, 175, 145],
+      totalChars: 42,
+      pastedChars: 0,
+      backspaceCount: 1,
+      fillDurationMs: 6_500,
+      amountVnd: 1_500_000,
+    });
+    c.eq(humanBehavior.riskLevel, "NORMAL", "Nhịp gõ tự nhiên của người thật → NORMAL");
+
+    // 2. Dấu hiệu RAT / Macro nhịp gõ đều tăm tắp + dán kịch bản
+    const ratMacroBehavior = evaluateBehavioralBiometrics({
+      keystrokeIntervalsMs: [40, 40, 41, 40, 40, 39, 40, 40, 41, 40, 40, 40],
+      totalChars: 60,
+      pastedChars: 55,
+      backspaceCount: 0,
+      fillDurationMs: 500,
+      amountVnd: 25_000_000,
+    });
+    c.eq(ratMacroBehavior.riskLevel, "ANOMALY", "Nhịp phím robot (stddev < 8ms) + dán hàng loạt → ANOMALY");
+    c.ok(ratMacroBehavior.score >= 55, `Điểm bất thường hành vi >= 55 (thực tế=${ratMacroBehavior.score})`);
+
+    // 3. Xuất Hồ sơ Tố giác C05 & Kiểm tra chữ ký SHA-256 + HTML in PDF
+    const pack = buildC05EvidencePack({
+      suspectedBank: "MBBank",
+      suspectedAccount: "999988887777",
+      suspectedHolder: "NGUYEN VAN SCAM",
+      amountVnd: 12_000_000,
+      incidentSummary: "Đối tượng giả danh cán bộ công an yêu cầu chuyển 12 triệu vào tài khoản tạm giữ.",
+      suspiciousUrlOrQr: "http://vneid-congan.xyz/vneid.apk",
+      deviceId: "DEV-TEST123456",
+      socEvents: [],
+    });
+    c.ok(pack.caseId.startsWith("C05-"), `Sinh mã hồ sơ chuẩn C05-xxxx (${pack.caseId})`);
+    c.ok(/^[0-9a-f]{64}$/.test(pack.digestSha256), "Đóng dấu chữ ký toàn vẹn SHA-256 (64 ký tự hex)");
+
+    const html = renderC05PrintableHtml(pack);
+    c.ok(html.includes(pack.caseId) && html.includes(pack.digestSha256), "HTML in PDF chứa đầy đủ mã hồ sơ & SHA-256");
+    c.ok(html.includes("khonggianmang.vn") && html.includes("999988887777"), "HTML in PDF chứa STK nghi vấn & hướng dẫn tố giác C05");
+  });
+
+  await runCase("E2E-18", "Gói 4 Tier-0: Cross-Device Cloud Security Sync (Đẩy & Kéo Panic Lock đa thiết bị)", async (c) => {
+    socStore.reset();
+    const syncCode = `TRUSTPAY-FAMILY-SYNC-${Date.now()}`;
+
+    // Thiết bị A bật Panic Lock và đẩy lên Đám mây
+    const pushRes = await cloudSyncPost(
+      new Request("http://localhost:3000/api/security/cloud-sync", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          syncCode,
+          envelope: {
+            panicLocked: true,
+            panicLockedAt: new Date().toISOString(),
+            panicLockReason: "Khóa khẩn cấp từ Điện thoại A",
+            seniorShield: {
+              enabled: true,
+              maxStrangerTransferVnd: 3_000_000,
+              voiceGuidanceEnabled: true,
+              largeUiText: true,
+            },
+            events: [
+              {
+                id: "SOC-CLOUD-01",
+                timestamp: new Date().toISOString(),
+                kind: "PANIC_LOCK",
+                severity: "CRITICAL",
+                title: "PANIC LOCK từ Điện thoại A",
+                detail: "Đóng băng toàn bộ hệ thống từ xa",
+              },
+            ],
+            updatedAt: new Date().toISOString(),
+          },
+        }),
+      }),
+    );
+    c.eq(pushRes.status, 200, "POST /api/security/cloud-sync đẩy trạng thái bảo mật thành công");
+
+    // Thiết bị B (đang mở bình thường) kéo từ Đám mây bằng cùng Mã Két Đồng Bộ
+    const pullRes = await cloudSyncGet(
+      new Request(`http://localhost:3000/api/security/cloud-sync?syncCode=${encodeURIComponent(syncCode)}`),
+    );
+    c.eq(pullRes.status, 200, "GET /api/security/cloud-sync kéo trạng thái thành công");
+    const pullBody = (await pullRes.json()) as {
+      ok: boolean;
+      storageMode: "cloud-redis" | "local-only";
+      envelope: Parameters<typeof applyCloudSecurityEnvelope>[0] | null;
+    };
+    c.ok(pullBody.ok && pullBody.envelope !== null, "Nhận đủ envelope bảo mật từ Đám mây");
+
+    if (pullBody.envelope) {
+      applyCloudSecurityEnvelope(pullBody.envelope, pullBody.storageMode);
+    }
+    const syncedSnap = socStore.getSnapshot();
+    c.ok(syncedSnap.panicLocked, "Thiết bị B tự động khóa Panic Lock ngay lập tức khi kéo từ Đám mây!");
+    c.ok(syncedSnap.seniorShield.enabled && syncedSnap.seniorShield.maxStrangerTransferVnd === 3_000_000, "Đồng bộ chuẩn cấu hình Senior Shield sang Thiết bị B");
+    c.ok(syncedSnap.events.some((ev) => ev.id === "SOC-CLOUD-01"), "Đồng bộ đầy đủ nhật ký sự kiện SOC sang Thiết bị B");
+
+    // Từ chối mã két quá ngắn (< 8 ký tự)
+    const badCodeRes = await cloudSyncGet(new Request("http://localhost:3000/api/security/cloud-sync?syncCode=123"));
+    c.eq(badCodeRes.status, 400, "Từ chối HTTP 400 nếu Mã Két Đồng Bộ < 8 ký tự");
+
     socStore.reset();
   });
 

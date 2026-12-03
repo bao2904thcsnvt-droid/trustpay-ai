@@ -7,20 +7,24 @@ import {
   Clock,
   Fingerprint,
   Gauge,
+  HeartHandshake,
   KeyRound,
   MapPin,
   PhoneOff,
   Radar,
+  Send,
   ShieldAlert,
   ShieldCheck,
   UserCheck,
   UserPlus,
+  Volume2,
 } from "lucide-react";
 import {
   appendSocEvent,
   bindTrustedDevice,
   CURFEW_DELAY_SECONDS,
   DEFAULT_GUARDIAN_PIN,
+  setRemoteGuardianConfig,
   useSocState,
   verifyGuardianPin,
   type CurfewDecision,
@@ -34,6 +38,8 @@ import {
   evaluateMuleRadar,
   HIGH_RISK_COOLING_SECONDS,
 } from "@/lib/security/tier1-banking-security";
+import type { BehavioralBiometricsReport } from "@/lib/security/behavioral-biometrics";
+import { speakVietnameseWarning } from "@/lib/security/push-alerts";
 import { useI18n } from "@/components/i18n/I18nProvider";
 
 export interface TransferSecurityGateProps {
@@ -48,6 +54,7 @@ export interface TransferSecurityGateProps {
   isKnownTrustedPayee: boolean;
   activeCallInProgress: boolean;
   deviceTrusted: boolean;
+  behavioralReport?: BehavioralBiometricsReport | null;
   geoDecision: GeoFenceDecision;
   curfewDecision: CurfewDecision;
   biometricVerified: boolean;
@@ -81,6 +88,7 @@ export default function TransferSecurityGate({
   isKnownTrustedPayee,
   activeCallInProgress,
   deviceTrusted,
+  behavioralReport = null,
   geoDecision,
   curfewDecision,
   biometricVerified,
@@ -215,21 +223,105 @@ export default function TransferSecurityGate({
     return () => window.clearInterval(interval);
   }, [countdownKey, needsCountdown, requiredDelaySec, onCurfewTimerCompleted]);
 
-  const handleVerifyGuardianPin = (event: FormEvent<HTMLFormElement>) => {
+  const [remoteOtpBusy, setRemoteOtpBusy] = useState(false);
+  const [remoteOtpInfo, setRemoteOtpInfo] = useState<string | null>(null);
+  const [remoteOtpPreview, setRemoteOtpPreview] = useState<string | null>(null);
+  const seniorVoiceSpokenRef = useRef<string | null>(null);
+
+  const seniorShieldTriggered =
+    soc.seniorShield.enabled && !isKnownTrustedPayee && amountVnd > soc.seniorShield.maxStrangerTransferVnd;
+
+  useEffect(() => {
+    if (
+      seniorShieldTriggered &&
+      soc.seniorShield.voiceGuidanceEnabled &&
+      seniorVoiceSpokenRef.current !== sessionId
+    ) {
+      seniorVoiceSpokenRef.current = sessionId;
+      speakVietnameseWarning(
+        `Chú ý! Chế độ bảo vệ người cao tuổi đang bật. Giao dịch ${amountVnd.toLocaleString("vi-VN")} đồng cho người nhận lần đầu cần gọi điện cho người thân xác nhận mã duyệt trước khi chuyển.`,
+      );
+    }
+  }, [seniorShieldTriggered, soc.seniorShield.voiceGuidanceEnabled, sessionId, amountVnd]);
+
+  const handleRequestRemoteGuardianOtp = async () => {
+    setRemoteOtpBusy(true);
+    setRemoteOtpInfo(null);
+    setPinError(null);
+    try {
+      const res = await fetch("/api/security/guardian-alert", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          eventType: seniorShieldTriggered ? "SENIOR_SHIELD_APPROVAL" : "HIGH_RISK_TRANSFER",
+          sessionId,
+          guardianName: soc.remoteGuardian.guardianName,
+          amountVnd,
+          recipient: recipientAccountName || recipientAccountNumber || "Người nhận mới",
+          reason: seniorShieldTriggered
+            ? `Senior Shield: vượt hạn mức người lạ (${soc.seniorShield.maxStrangerTransferVnd.toLocaleString("vi-VN")}đ).`
+            : `Giao dịch rủi ro cao (${dynamicRisk.score}/100) cần phê duyệt từ xa.`,
+          gps: soc.lastKnownGps,
+        }),
+      });
+      const json = (await res.json()) as { ok?: boolean; message?: string; previewOtp?: string | null };
+      if (json.ok) {
+        setRemoteGuardianConfig({ lastAlertAt: new Date().toISOString() });
+        setRemoteOtpInfo(json.message ?? "Đã gửi mã duyệt 6 số tới Người giám hộ.");
+        setRemoteOtpPreview(json.previewOtp ?? null);
+        appendSocEvent({
+          kind: "REMOTE_GUARDIAN",
+          severity: "WARNING",
+          title: `Gửi yêu cầu OTP Người giám hộ từ xa (${amountVnd.toLocaleString("vi-VN")}đ)`,
+          detail: json.message ?? "Đã phát cảnh báo phê duyệt từ xa.",
+          amountVnd,
+        });
+      } else {
+        setRemoteOtpInfo("Không gửi được yêu cầu duyệt từ xa lúc này.");
+      }
+    } catch {
+      setRemoteOtpInfo("Lỗi kết nối tới /api/security/guardian-alert.");
+    } finally {
+      setRemoteOtpBusy(false);
+    }
+  };
+
+  const handleVerifyGuardianPin = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (verifyGuardianPin(soc, pinInput)) {
       setPinInput("");
       setPinError(null);
       onGuardianPinVerified();
-    } else {
-      setPinError(`Sai Mã PIN Người giám hộ (mặc định kiểm thử: ${DEFAULT_GUARDIAN_PIN}).`);
+      return;
     }
+    // Hỗ trợ xác minh bằng Mã OTP 6 số gửi từ xa qua Telegram/Webhook Người giám hộ
+    try {
+      const res = await fetch("/api/security/guardian-alert", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ sessionId, otp: pinInput }),
+      });
+      const json = (await res.json()) as { valid?: boolean; reason?: string };
+      if (json.valid) {
+        setPinInput("");
+        setPinError(null);
+        setRemoteOtpPreview(null);
+        onGuardianPinVerified();
+        return;
+      }
+    } catch {
+      // ignore and fall through to error
+    }
+    setPinError(`Sai Mã PIN hoặc Mã OTP Người giám hộ (PIN mặc định kiểm thử: ${DEFAULT_GUARDIAN_PIN}).`);
   };
 
-  const guardianRequired = geoDecision.triggered || dynamicRisk.requireGuardianPin;
+  const behavioralAnomaly = behavioralReport?.riskLevel === "ANOMALY";
+  const guardianRequired =
+    geoDecision.triggered || dynamicRisk.requireGuardianPin || seniorShieldTriggered || behavioralAnomaly;
   const guardianPending = guardianRequired && !guardianPinVerified;
   const delayPending = requiredDelaySec > 0 && !curfewTimerCompleted;
-  const bioPending = (curfewDecision.inCurfewWindow || dynamicRisk.requireBiometric) && !biometricVerified;
+  const bioPending =
+    (curfewDecision.inCurfewWindow || dynamicRisk.requireBiometric || behavioralAnomaly) && !biometricVerified;
   const antiRatPending = antiRat.triggered && !antiRatAttested;
   const allCleared = !guardianPending && !delayPending && !bioPending && !antiRatPending;
 
@@ -452,12 +544,21 @@ export default function TransferSecurityGate({
                   <MapPin className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" />
                   <div>
                     <p className="text-xs font-extrabold text-rose-900">
-                      {geoDecision.triggered
-                        ? `Cảnh báo ngoài Vùng an toàn (${geoDecision.distanceMeters?.toLocaleString("vi-VN")}m > 500m)`
-                        : `Giao dịch rủi ro CAO (${dynamicRisk.score}/100) — Bắt buộc Mã PIN Người giám hộ`}
+                      {seniorShieldTriggered
+                        ? `Senior Shield: Chuyển người lạ vượt ngưỡng ${soc.seniorShield.maxStrangerTransferVnd.toLocaleString("vi-VN")}đ`
+                        : behavioralAnomaly
+                          ? `Cảnh báo Sinh trắc Hành vi (${behavioralReport?.score ?? 0}/100) — Bắt buộc xác nhận Người giám hộ`
+                          : geoDecision.triggered
+                            ? `Cảnh báo ngoài Vùng an toàn (${geoDecision.distanceMeters?.toLocaleString("vi-VN")}m > 500m)`
+                            : `Giao dịch rủi ro CAO (${dynamicRisk.score}/100) — Bắt buộc Mã PIN / OTP Người giám hộ`}
                     </p>
                     <p className="mt-0.5 text-[11px] leading-relaxed text-slate-600">
-                      {geoDecision.reason ?? "Yêu cầu xác nhận Mã PIN Người giám hộ trước khi mở mã VietQR chuyển tiền thật."}
+                      {seniorShieldTriggered
+                        ? "Chế độ Bảo vệ Người cao tuổi đang khóa giao dịch này. Hãy gọi điện trực tiếp cho người thân lấy mã duyệt 6 số."
+                        : behavioralAnomaly
+                          ? behavioralReport?.summary
+                          : geoDecision.reason ??
+                            "Yêu cầu xác nhận Mã PIN hoặc Mã OTP từ xa của Người giám hộ trước khi mở mã VietQR chuyển tiền thật."}
                     </p>
                   </div>
                 </div>
@@ -470,30 +571,77 @@ export default function TransferSecurityGate({
               </div>
 
               {!guardianPinVerified && (
-                <form onSubmit={handleVerifyGuardianPin} className="mt-3 flex flex-col gap-2 sm:flex-row">
-                  <div className="relative flex-1">
-                    <KeyRound className="pointer-events-none absolute top-2.5 left-3 h-4 w-4 text-rose-600" />
-                    <input
-                      type="password"
-                      inputMode="numeric"
-                      maxLength={6}
-                      value={pinInput}
-                      onChange={(e) => {
-                        setPinInput(e.target.value.replace(/\D/g, "").slice(0, 6));
-                        setPinError(null);
-                      }}
-                      placeholder={`Nhập Mã PIN Người giám hộ (6 số — mặc định ${DEFAULT_GUARDIAN_PIN})`}
-                      className="w-full rounded-xl border border-rose-200 bg-rose-50/40 py-2 pr-3 pl-9 font-mono text-xs text-slate-900 focus:border-rose-500 focus:bg-white focus:outline-none"
-                    />
+                <div className="mt-3 space-y-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={remoteOtpBusy}
+                      onClick={() => void handleRequestRemoteGuardianOtp()}
+                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-[11px] font-bold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60"
+                    >
+                      <Send className="h-3.5 w-3.5" />
+                      {remoteOtpBusy ? "Đang gửi Telegram..." : "Gửi mã duyệt 6 số tới Người thân (Telegram/Webhook)"}
+                    </button>
+                    {seniorShieldTriggered && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          speakVietnameseWarning(
+                            `Bác đang chuyển ${amountVnd.toLocaleString("vi-VN")} đồng cho người lạ. Hãy gọi điện xác nhận với con cháu trước khi tiếp tục.`,
+                          )
+                        }
+                        className="inline-flex cursor-pointer items-center gap-1 rounded-xl border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 text-[11px] font-bold text-indigo-700"
+                      >
+                        <Volume2 className="h-3.5 w-3.5" />
+                        Đọc to cảnh báo
+                      </button>
+                    )}
+                    {behavioralReport && (
+                      <span
+                        className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[10px] font-bold ${
+                          behavioralReport.riskLevel === "ANOMALY"
+                            ? "bg-rose-100 text-rose-800"
+                            : behavioralReport.riskLevel === "ELEVATED"
+                              ? "bg-amber-100 text-amber-800"
+                              : "bg-emerald-100 text-emerald-800"
+                        }`}
+                      >
+                        <HeartHandshake className="h-3 w-3" />
+                        Hành vi: {behavioralReport.riskLevel} ({behavioralReport.score}/100)
+                      </span>
+                    )}
                   </div>
-                  <button
-                    type="submit"
-                    disabled={pinInput.length !== 6}
-                    className="inline-flex shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-extrabold text-white shadow-xs transition-colors hover:bg-rose-700 disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    <span>Xác nhận PIN Người giám hộ</span>
-                  </button>
-                </form>
+                  {remoteOtpInfo && (
+                    <p className="rounded-xl bg-emerald-50 px-3 py-1.5 text-[11px] font-medium text-emerald-900">
+                      {remoteOtpInfo}
+                      {remoteOtpPreview ? ` · Mã xem trước: ${remoteOtpPreview}` : ""}
+                    </p>
+                  )}
+                  <form onSubmit={(e) => void handleVerifyGuardianPin(e)} className="flex flex-col gap-2 sm:flex-row">
+                    <div className="relative flex-1">
+                      <KeyRound className="pointer-events-none absolute top-2.5 left-3 h-4 w-4 text-rose-600" />
+                      <input
+                        type="password"
+                        inputMode="numeric"
+                        maxLength={6}
+                        value={pinInput}
+                        onChange={(e) => {
+                          setPinInput(e.target.value.replace(/\D/g, "").slice(0, 6));
+                          setPinError(null);
+                        }}
+                        placeholder={`Nhập Mã PIN hoặc OTP 6 số Người giám hộ (mặc định ${DEFAULT_GUARDIAN_PIN})`}
+                        className="w-full rounded-xl border border-rose-200 bg-rose-50/40 py-2 pr-3 pl-9 font-mono text-xs text-slate-900 focus:border-rose-500 focus:bg-white focus:outline-none"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={pinInput.length !== 6}
+                      className="inline-flex shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-extrabold text-white shadow-xs transition-colors hover:bg-rose-700 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      <span>Xác nhận PIN / OTP</span>
+                    </button>
+                  </form>
+                </div>
               )}
               {pinError && <p className="mt-1.5 text-[11px] font-semibold text-rose-700">{pinError}</p>}
             </div>

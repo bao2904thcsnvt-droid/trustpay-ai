@@ -148,14 +148,19 @@ import AppLockModal from "@/components/security/AppLockModal";
 import AppLockSettings from "@/components/security/AppLockSettings";
 import PanicLockBanner from "@/components/security/PanicLockBanner";
 import TransferSecurityGate from "@/components/security/TransferSecurityGate";
+import Tier0DefenseHub from "@/components/security/Tier0DefenseHub";
+import type { BehavioralBiometricsReport } from "@/lib/security/behavioral-biometrics";
+import { sendLocalSecurityPush } from "@/lib/security/push-alerts";
 import {
   activatePanicLock,
   appendSocEvent,
+  applyCloudSecurityEnvelope,
   createDecoyLinkedAccount,
   evaluateCurfewTimeLock,
   evaluateGeoFence,
   socStore,
   useSocState,
+  type CloudSecurityEnvelope,
   type CurfewDecision,
   type GeoFenceDecision,
 } from "@/lib/security/soc-store";
@@ -227,6 +232,8 @@ interface TransferSession {
   memo: string | null;
   /** Vòng 7: mức rủi ro hợp nhất của AI Agent (chỉ nâng — dùng để khóa chuyển tiền thật). */
   agentLevel: TransactionAnalysisResponse["scamReport"]["riskLevel"];
+  /** Tier-0: Báo cáo sinh trắc học hành vi (nhịp phím, tỉ lệ dán, dấu hiệu thao túng/RAT). */
+  behavioralReport?: BehavioralBiometricsReport | null;
 }
 
 /** Lệnh điền sẵn cho biểu mẫu chuyển tiền (panel remount theo `nonce`). */
@@ -453,6 +460,32 @@ export default function TrustPayApp() {
       if (heroTimerRef.current !== null) window.clearTimeout(heroTimerRef.current);
     };
   }, []);
+
+    // Tier-0: Đồng bộ Đám mây Đa thiết bị (nếu người dùng đã cài Mã Két Đồng Bộ, tự động kéo trạng thái Panic Lock)
+  useEffect(() => {
+    const code = soc.cloudSync.syncCode;
+    if (!code || code.length < 8) return;
+    const pull = async () => {
+      try {
+        const res = await fetch(`/api/security/cloud-sync?syncCode=${encodeURIComponent(code)}`, { cache: "no-store" });
+        if (!res.ok) return;
+        const json = (await res.json()) as {
+          ok?: boolean;
+          storageMode?: "cloud-redis" | "local-only";
+          envelope?: CloudSecurityEnvelope | null;
+        };
+        if (json.ok && json.envelope) {
+          applyCloudSecurityEnvelope(json.envelope, json.storageMode ?? "local-only");
+        }
+      } catch {
+        // Bỏ qua lỗi mạng tạm thời
+      }
+    };
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void pull();
+    }, 20_000);
+    return () => window.clearInterval(timer);
+  }, [soc.cloudSync.syncCode]);
 
   // Vòng 4 — lối tắt PWA (manifest `shortcuts`): `/?action=scan` mở Camera quét QR, `/?action=split`
   // mở Chia tiền nhóm. Chạy trong hẹn giờ để Strict Mode (effect chạy 2 lần) không lặp hành động.
@@ -826,7 +859,17 @@ export default function TrustPayApp() {
       payee,
       memo: meta.memo ?? null,
       agentLevel: report.finalLevel,
+      behavioralReport: meta.behavioralReport ?? null,
     });
+    if (meta.behavioralReport?.riskLevel === "ANOMALY") {
+      appendSocEvent({
+        kind: "BEHAVIORAL_ANOMALY",
+        severity: "CRITICAL",
+        title: `Sinh trắc Hành vi phát hiện bất thường (${meta.behavioralReport.score}/100)`,
+        detail: meta.behavioralReport.signals[0] ?? meta.behavioralReport.summary,
+        amountVnd: result.parsedAmount,
+      });
+    }
     setGuardianApproveError(null);
     setBiometricRequest(null);
 
@@ -2363,6 +2406,20 @@ export default function TrustPayApp() {
       return { kind: "locked", reason: "risk" };
     }
     const geoGuardianApproved = Boolean(geoDecision?.triggered) && guardianPinVerifiedSessionId === transfer.id;
+    const transferPayeeKnownNow = Boolean(
+      transfer.payee && isTrustedPayeeSaved(hub, transfer.payee.institutionCode, transfer.payee.accountNumber),
+    );
+    const seniorBlocked =
+      soc.seniorShield.enabled &&
+      !transferPayeeKnownNow &&
+      transfer.analysis.parsedAmount > soc.seniorShield.maxStrangerTransferVnd &&
+      guardianPinVerifiedSessionId !== transfer.id;
+    if (seniorBlocked) {
+      return { kind: "locked", reason: "risk" };
+    }
+    if (transfer.behavioralReport?.riskLevel === "ANOMALY" && guardianPinVerifiedSessionId !== transfer.id) {
+      return { kind: "locked", reason: "risk" };
+    }
     if (geoDecision?.triggered && !geoGuardianApproved) {
       return { kind: "locked", reason: "risk" };
     }
@@ -2509,6 +2566,46 @@ export default function TrustPayApp() {
     }
     activatePanicLock("Người dùng kích hoạt Khóa khẩn cấp 1-chạm (Panic Lock) trên thanh Header.");
     recordAudit("GUARDIAN", { action: "PANIC_LOCK_ACTIVATED", severity: "CRITICAL" });
+    sendLocalSecurityPush(
+      "TRUSTPAY AI — PANIC LOCK ĐÃ KÍCH HOẠT",
+      "Toàn bộ thanh toán đã đóng băng khẩn cấp và ghi nhận vào Trung tâm SOC (/soc).",
+      "trustpay-panic-lock",
+    );
+    // Đẩy ngay lệnh đóng băng lên Đám mây (Upstash Redis) để khóa luôn thiết bị thứ 2 nếu đã ghép nối
+    const currentSoc = socStore.getSnapshot();
+    if (currentSoc.cloudSync.syncCode && currentSoc.cloudSync.syncCode.length >= 8) {
+      void fetch("/api/security/cloud-sync", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          syncCode: currentSoc.cloudSync.syncCode,
+          envelope: {
+            panicLocked: true,
+            panicLockedAt: currentSoc.panicLockedAt,
+            panicLockReason: currentSoc.panicLockReason,
+            seniorShield: currentSoc.seniorShield,
+            events: currentSoc.events.slice(0, 30),
+            updatedAt: new Date().toISOString(),
+          },
+        }),
+      }).catch(() => {});
+    }
+    // Bắn cảnh báo tới Telegram / Webhook Người giám hộ nếu đang bật
+    if (currentSoc.remoteGuardian.enabled && currentSoc.remoteGuardian.notifyOnPanicOrDuress) {
+      void fetch("/api/security/guardian-alert", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          eventType: "PANIC_LOCK_EMERGENCY",
+          sessionId: `PANIC-${Date.now()}`,
+          guardianName: currentSoc.remoteGuardian.guardianName,
+          amountVnd: 0,
+          recipient: "Toàn bộ tài khoản đã đóng băng",
+          reason: "Chủ tài khoản vừa bấm Khóa Khẩn Cấp 1-chạm (Panic Lock).",
+          gps: currentSoc.lastKnownGps,
+        }),
+      }).catch(() => {});
+    }
     window.scrollTo({ top: 0, behavior: "smooth" });
     showToast({
       type: "warning",
@@ -2539,6 +2636,7 @@ export default function TrustPayApp() {
           isKnownTrustedPayee={transferPayeeKnown}
           activeCallInProgress={features.callShield.active}
           deviceTrusted={deviceTrusted}
+          behavioralReport={transfer.behavioralReport ?? null}
           geoDecision={
             geoDecision ?? {
               triggered: false,
@@ -2676,6 +2774,22 @@ export default function TrustPayApp() {
         />
       )}
       {promaxPanels}
+      {!embedMode && (
+        <Tier0DefenseHub
+          behavioralReport={transfer?.behavioralReport ?? null}
+          activeSuspect={
+            transfer
+              ? {
+                  bank: transfer.payee?.institutionCode,
+                  accountNumber: transfer.payee?.accountNumber,
+                  accountHolder: transfer.payee?.accountName || transfer.analysis.recipient,
+                  amountVnd: transfer.analysis.parsedAmount,
+                  summary: transfer.commandText,
+                }
+              : null
+          }
+        />
+      )}
     </>
   );
 

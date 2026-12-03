@@ -4,6 +4,7 @@ import {
   BIOMETRIC_SINGLE_TXN_THRESHOLD_VND,
 } from "@/lib/compliance/biometric-policy";
 import { isPersistentSyncStoreConfigured } from "@/lib/banking/bank-sync";
+import { isCloudSecurityRedisConfigured } from "@/lib/security/cloud-sync";
 import { isTurnstileServerConfigured, isTurnstileSiteConfigured } from "@/lib/cloudflare";
 
 /**
@@ -39,6 +40,10 @@ export async function GET(req?: Request) {
         webhookSecured: Boolean(process.env.WEBHOOK_SECRET_KEY?.trim()),
         sepayServerTokenConfigured: Boolean(process.env.SEPAY_API_TOKEN?.trim()),
         persistentSyncStore: isPersistentSyncStoreConfigured() ? "redis" : "memory",
+        cloudSecuritySync: isCloudSecurityRedisConfigured() ? "cloud-redis" : "local-only",
+        telegramGuardianConfigured: Boolean(
+          process.env.TELEGRAM_BOT_TOKEN?.trim() && process.env.TELEGRAM_GUARDIAN_CHAT_ID?.trim(),
+        ),
         rateLimitEnabled: true,
         turnstileServerConfigured: isTurnstileServerConfigured(),
         trustCfHeaders: process.env.TRUST_CF_HEADERS === "1",

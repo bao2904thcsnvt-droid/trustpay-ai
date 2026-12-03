@@ -149,6 +149,8 @@ import AppLockSettings from "@/components/security/AppLockSettings";
 import PanicLockBanner from "@/components/security/PanicLockBanner";
 import TransferSecurityGate from "@/components/security/TransferSecurityGate";
 import Tier0DefenseHub from "@/components/security/Tier0DefenseHub";
+import ApexSecurityConsole from "@/components/security/ApexSecurityConsole";
+import { decryptVaultPayload, encryptVaultPayload, isEncryptedVaultBlob, type EncryptedVaultBlob } from "@/lib/security/e2ee-vault";
 import type { BehavioralBiometricsReport } from "@/lib/security/behavioral-biometrics";
 import { sendLocalSecurityPush } from "@/lib/security/push-alerts";
 import {
@@ -473,9 +475,18 @@ export default function TrustPayApp() {
           ok?: boolean;
           storageMode?: "cloud-redis" | "local-only";
           envelope?: CloudSecurityEnvelope | null;
+          encryptedEnvelope?: EncryptedVaultBlob | null;
         };
-        if (json.ok && json.envelope) {
-          applyCloudSecurityEnvelope(json.envelope, json.storageMode ?? "local-only");
+        let resolved: CloudSecurityEnvelope | null = json.envelope ?? null;
+        if (json.ok && isEncryptedVaultBlob(json.encryptedEnvelope)) {
+          try {
+            resolved = await decryptVaultPayload<CloudSecurityEnvelope>(json.encryptedEnvelope, code);
+          } catch {
+            resolved = null;
+          }
+        }
+        if (json.ok && resolved) {
+          applyCloudSecurityEnvelope(resolved, json.storageMode ?? "local-only");
         }
       } catch {
         // Bỏ qua lỗi mạng tạm thời
@@ -2571,24 +2582,27 @@ export default function TrustPayApp() {
       "Toàn bộ thanh toán đã đóng băng khẩn cấp và ghi nhận vào Trung tâm SOC (/soc).",
       "trustpay-panic-lock",
     );
-    // Đẩy ngay lệnh đóng băng lên Đám mây (Upstash Redis) để khóa luôn thiết bị thứ 2 nếu đã ghép nối
+    // Đẩy ngay lệnh đóng băng mã hóa E2EE AES-256-GCM lên Đám mây (Upstash Redis) để khóa luôn thiết bị thứ 2 nếu đã ghép nối
     const currentSoc = socStore.getSnapshot();
     if (currentSoc.cloudSync.syncCode && currentSoc.cloudSync.syncCode.length >= 8) {
-      void fetch("/api/security/cloud-sync", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          syncCode: currentSoc.cloudSync.syncCode,
-          envelope: {
-            panicLocked: true,
-            panicLockedAt: currentSoc.panicLockedAt,
-            panicLockReason: currentSoc.panicLockReason,
-            seniorShield: currentSoc.seniorShield,
-            events: currentSoc.events.slice(0, 30),
-            updatedAt: new Date().toISOString(),
-          },
-        }),
-      }).catch(() => {});
+      const code = currentSoc.cloudSync.syncCode;
+      const panicEnvelope: CloudSecurityEnvelope = {
+        panicLocked: true,
+        panicLockedAt: currentSoc.panicLockedAt,
+        panicLockReason: currentSoc.panicLockReason,
+        seniorShield: currentSoc.seniorShield,
+        events: currentSoc.events.slice(0, 30),
+        updatedAt: new Date().toISOString(),
+      };
+      void encryptVaultPayload(panicEnvelope, code)
+        .then((encryptedEnvelope) =>
+          fetch("/api/security/cloud-sync", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ syncCode: code, encryptedEnvelope }),
+          }),
+        )
+        .catch(() => {});
     }
     // Bắn cảnh báo tới Telegram / Webhook Người giám hộ nếu đang bật
     if (currentSoc.remoteGuardian.enabled && currentSoc.remoteGuardian.notifyOnPanicOrDuress) {
@@ -2637,6 +2651,7 @@ export default function TrustPayApp() {
           activeCallInProgress={features.callShield.active}
           deviceTrusted={deviceTrusted}
           behavioralReport={transfer.behavioralReport ?? null}
+          recentTransactions={wallet.transactions}
           geoDecision={
             geoDecision ?? {
               triggered: false,
@@ -2775,20 +2790,35 @@ export default function TrustPayApp() {
       )}
       {promaxPanels}
       {!embedMode && (
-        <Tier0DefenseHub
-          behavioralReport={transfer?.behavioralReport ?? null}
-          activeSuspect={
-            transfer
-              ? {
-                  bank: transfer.payee?.institutionCode,
-                  accountNumber: transfer.payee?.accountNumber,
-                  accountHolder: transfer.payee?.accountName || transfer.analysis.recipient,
-                  amountVnd: transfer.analysis.parsedAmount,
-                  summary: transfer.commandText,
-                }
-              : null
-          }
-        />
+        <>
+          <Tier0DefenseHub
+            behavioralReport={transfer?.behavioralReport ?? null}
+            activeSuspect={
+              transfer
+                ? {
+                    bank: transfer.payee?.institutionCode,
+                    accountNumber: transfer.payee?.accountNumber,
+                    accountHolder: transfer.payee?.accountName || transfer.analysis.recipient,
+                    amountVnd: transfer.analysis.parsedAmount,
+                    summary: transfer.commandText,
+                  }
+                : null
+            }
+          />
+          <ApexSecurityConsole
+            activeSuspect={
+              transfer
+                ? {
+                    bank: transfer.payee?.institutionCode,
+                    accountNumber: transfer.payee?.accountNumber,
+                    accountHolder: transfer.payee?.accountName || transfer.analysis.recipient,
+                    amountVnd: transfer.analysis.parsedAmount,
+                    summary: transfer.commandText,
+                  }
+                : null
+            }
+          />
+        </>
       )}
     </>
   );

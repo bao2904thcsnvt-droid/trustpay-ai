@@ -18,6 +18,16 @@ import { POST as analyzePost } from "../app/api/analyze/route";
 import { GET as healthGet } from "../app/api/health/route";
 import { POST as guardianAlertPost, PUT as guardianAlertPut, GET as guardianAlertGet } from "../app/api/security/guardian-alert/route";
 import { POST as cloudSyncPost, GET as cloudSyncGet } from "../app/api/security/cloud-sync/route";
+import { POST as threatIntelPost, GET as threatIntelGet } from "../app/api/security/threat-intel/route";
+import { evaluateSmurfingVelocity } from "../lib/security/apex-threat-engine";
+import { decryptVaultPayload, encryptVaultPayload, isEncryptedVaultBlob } from "../lib/security/e2ee-vault";
+import { evaluateSecurityPosture } from "../lib/security/security-posture";
+import {
+  generateBankDisputeLetter,
+  generateC05PoliceReportLetter,
+  SCAM_DRILL_SCENARIOS,
+  scoreScamFireDrill,
+} from "../lib/security/apex-drill-dispute";
 import {
   analyzeBillImageForensics,
   analyzeLiveVoiceTranscript,
@@ -1356,6 +1366,168 @@ async function main() {
     c.eq(badCodeRes.status, 400, "Từ chối HTTP 400 nếu Mã Két Đồng Bộ < 8 ký tự");
 
     socStore.reset();
+  });
+
+  await runCase("E2E-19", "APEX 1: Smurfing/Velocity Shield (chống chia nhỏ lệnh 9,5tr né TT 50) & Community Scam Registry SHA-256", async (c) => {
+    const nowMs = Date.parse("2026-12-03T12:00:00.000Z");
+    // 1. Giao dịch đơn lẻ bình thường → LOW
+    const singleOk = evaluateSmurfingVelocity({
+      proposedAmountVnd: 2_000_000,
+      proposedRecipient: "Shop Hoa Tuoi",
+      recentTransactions: [],
+      nowMs,
+    });
+    c.ok(!singleOk.triggered && singleOk.riskLevel === "LOW", "Giao dịch đơn 2tr không kích hoạt Smurfing");
+
+    // 2. Kẻ gian dụ chia nhỏ 2 lệnh 9.500.000đ cách nhau 5 phút để né ngưỡng sinh trắc học 10tr
+    const smurfingHit = evaluateSmurfingVelocity({
+      proposedAmountVnd: 9_500_000,
+      proposedRecipient: "TK Tam Giu 99998888",
+      recentTransactions: [
+        {
+          amount: 9_500_000,
+          recipient: "TK Tam Giu 99998888",
+          timestamp: "2026-12-03T11:55:00.000Z",
+          status: "COMPLETED",
+        },
+        {
+          amount: 9_200_000,
+          recipient: "TK Tam Giu 99998888",
+          timestamp: "2026-12-03T11:51:00.000Z",
+          status: "COMPLETED",
+        },
+      ],
+      nowMs,
+    });
+    c.ok(smurfingHit.triggered && smurfingHit.requireHardLock, "Phát hiện & khóa cứng chia nhỏ lệnh sát 10tr (Smurfing)");
+    c.eq(smurfingHit.riskLevel, "HIGH", "Xếp hạng rủi ro CAO khi phát hiện lách QĐ 2345 / TT 50");
+
+    // 3. Community Scam Registry (POST báo cáo ẩn danh SHA-256 + GET tra cứu khớp ngay)
+    const testAcc = `SCAM-MULE-${Date.now()}`;
+    const rep1 = await threatIntelPost(
+      new Request("http://localhost:3000/api/security/threat-intel", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          indicator: testAcc,
+          bankCode: "MBB",
+          category: "IMPERSONATION",
+          reasonHint: "Giả danh Công an yêu cầu chuyển khoản",
+        }),
+      }),
+    );
+    c.eq(rep1.status, 200, "POST /api/security/threat-intel ghi nhận báo cáo cộng đồng HTTP 200");
+    const rep1Json = (await rep1.json()) as { ok: boolean; record: { maskedLabel: string; reportCount: number } };
+    c.ok(rep1Json.ok && rep1Json.record.reportCount === 1, "Lưu lượt báo cáo đầu tiên (reportCount=1)");
+    c.ok(!rep1Json.record.maskedLabel.includes(testAcc), "Che ẩn PII theo Nghị định 13 (không trả STK thô)");
+
+    const lookupRes = await threatIntelGet(
+      new Request(`http://localhost:3000/api/security/threat-intel?indicator=${encodeURIComponent(testAcc)}&bankCode=MBB`),
+    );
+    c.eq(lookupRes.status, 200, "GET /api/security/threat-intel tra cứu HTTP 200");
+    const lookupJson = (await lookupRes.json()) as { reported: boolean; record: { reportCount: number; category: string } };
+    c.ok(lookupJson.reported && lookupJson.record.category === "IMPERSONATION", "Người dùng khác quét trúng bị cảnh báo ngay lập tức");
+  });
+
+  await runCase("E2E-20", "APEX 2: Zero-Knowledge E2EE AES-256-GCM Cloud Vault & Live OWASP/TT50 Security Posture Score", async (c) => {
+    const syncPass = "TRUSTPAY-ZERO-KNOWLEDGE-2026";
+    const secretPayload = {
+      panicLocked: true,
+      panicLockedAt: "2026-12-03T12:00:00.000Z",
+      panicLockReason: "Khóa khẩn cấp E2EE",
+      seniorShield: { enabled: true, maxStrangerTransferVnd: 4_000_000, voiceGuidanceEnabled: true, largeUiText: true },
+      events: [],
+      updatedAt: "2026-12-03T12:00:00.000Z",
+    };
+
+    // 1. Mã hóa AES-256-GCM Zero-Knowledge
+    const encrypted = await encryptVaultPayload(secretPayload, syncPass);
+    c.ok(isEncryptedVaultBlob(encrypted), "Sinh gói mã hóa hợp lệ chuẩn TP-E2EE-AES256GCM-V1");
+    c.ok(!encrypted.ciphertextB64.includes("Khóa khẩn cấp"), "Bản mã không để lộ 1 ký tự plaintext nào");
+
+    // 2. Đẩy gói mã hóa lên /api/security/cloud-sync và kéo về giải mã
+    const pushRes = await cloudSyncPost(
+      new Request("http://localhost:3000/api/security/cloud-sync", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ syncCode: syncPass, encryptedEnvelope: encrypted }),
+      }),
+    );
+    c.eq(pushRes.status, 200, "Server chấp nhận lưu gói Zero-Knowledge AES-256-GCM");
+    const pushJson = (await pushRes.json()) as { ok: boolean; e2ee: boolean };
+    c.ok(pushJson.ok && pushJson.e2ee === true, "Xác nhận chế độ Zero-Knowledge E2EE = true");
+
+    const pullRes = await cloudSyncGet(
+      new Request(`http://localhost:3000/api/security/cloud-sync?syncCode=${encodeURIComponent(syncPass)}`),
+    );
+    const pullJson = (await pullRes.json()) as {
+      ok: boolean;
+      e2ee: boolean;
+      envelope: unknown;
+      encryptedEnvelope: typeof encrypted;
+    };
+    c.ok(pullJson.ok && pullJson.e2ee && pullJson.envelope === null, "Server chỉ lưu bản mã (envelope plaintext = null)");
+
+    const decrypted = await decryptVaultPayload<typeof secretPayload>(pullJson.encryptedEnvelope, syncPass);
+    c.ok(decrypted.panicLocked && decrypted.panicLockReason === "Khóa khẩn cấp E2EE", "Giải mã AES-256-GCM chính xác 100%");
+
+    // 3. Sai mật khẩu → AES-GCM auth tag từ chối ngay
+    let wrongPassRejected = false;
+    try {
+      await decryptVaultPayload(pullJson.encryptedEnvelope, "WRONG-PASSPHRASE-999");
+    } catch {
+      wrongPassRejected = true;
+    }
+    c.ok(wrongPassRejected, "Sai Mã Két Đồng Bộ → từ chối giải mã AES-256-GCM ngay lập tức");
+
+    // 4. Bảng điểm OWASP MASVS / TT 50 NHNN Security Posture
+    socStore.reset();
+    const baseHub = createRealHubState();
+    const lowPosture = evaluateSecurityPosture({ soc: socStore.getSnapshot(), hub: baseHub, offlineSwReady: false });
+    bindTrustedDevice({ label: "iPhone 16 Pro" });
+    setDuressPin("999999", "trustpay-ai-demo", hashSecurityPin("123456", "trustpay-ai-demo"));
+    setSeniorShieldConfig({ enabled: true });
+    const higherPosture = evaluateSecurityPosture({ soc: socStore.getSnapshot(), hub: { ...baseHub, appLock: { ...baseHub.appLock, enabled: true } }, offlineSwReady: true });
+    c.ok(higherPosture.score > lowPosture.score, `Bật thêm lớp bảo vệ tăng điểm OWASP/TT50 (${lowPosture.score} → ${higherPosture.score})`);
+    socStore.reset();
+  });
+
+  await runCase("E2E-21", "APEX 3 & 4: Anti-Scam Fire Drill (Scam Immunity Score), Auto-Dispute Letters & Health APEX Telemetry", async (c) => {
+    // 1. Chấm điểm 100% khi chọn toàn bộ đáp án an toàn
+    const perfectAnswers: Record<string, string> = {};
+    for (const sc of SCAM_DRILL_SCENARIOS) {
+      const safe = sc.options.find((o) => o.isSafe);
+      if (safe) perfectAnswers[sc.id] = safe.id;
+    }
+    const perfect = scoreScamFireDrill(perfectAnswers);
+    c.eq(perfect.score, 100, "Trả lời đúng 5/5 tình huống lừa đảo → Điểm miễn dịch 100/100");
+    c.eq(perfect.grade, "MIỄN DỊCH TUYỆT ĐỐI", "Xếp hạng MIỄN DỊCH TUYỆT ĐỐI");
+
+    const zero = scoreScamFireDrill({});
+    c.eq(zero.score, 0, "Chưa trả lời tình huống nào → 0/100");
+
+    // 2. Tự soạn Đơn Khiếu nại Ngân hàng & Đơn Trình báo Công an C05
+    const pack = buildC05EvidencePack({
+      suspectedBank: "VietinBank",
+      suspectedAccount: "103884321111",
+      suspectedHolder: "TRAN VAN LUA DAO",
+      amountVnd: 18_500_000,
+      incidentSummary: "Giả danh shipper gửi link hủy hội viên chiếm đoạt 18,5 triệu.",
+      deviceId: "DEV-APEX999",
+      socEvents: [],
+    });
+    const bankLetter = generateBankDisputeLetter(pack);
+    const c05Letter = generateC05PoliceReportLetter(pack);
+    c.ok(bankLetter.includes("ĐƠN YÊU CẦU TRA SOÁT") && bankLetter.includes(pack.digestSha256), "Đơn Ngân hàng đúng mẫu hành chính + kèm chữ ký SHA-256");
+    c.ok(c05Letter.includes("Cục C05") && c05Letter.includes("103884321111"), "Đơn Trình báo C05 chứa đầy đủ STK nghi vấn & căn cứ pháp lý");
+
+    // 3. Health endpoint xác nhận sẵn sàng APEX (E2EE + Offline SW v3 + Community Threat Intel)
+    const healthRes = await healthGet(new Request("http://localhost:3000/api/health"));
+    const healthBody = (await healthRes.json()) as {
+      engines: { e2eeAes256GcmEnabled: boolean; offlinePwaSwVersion: string };
+    };
+    c.ok(healthBody.engines.e2eeAes256GcmEnabled === true, "/api/health báo bật E2EE AES-256-GCM");
+    c.eq(healthBody.engines.offlinePwaSwVersion, "trustpay-ai-apex-v3", "/api/health báo đúng phiên bản Offline PWA SW v3");
   });
 
   console.log("\n────────────────────────────────────────────────────────────────────────");

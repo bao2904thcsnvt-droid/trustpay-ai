@@ -39,6 +39,7 @@ import {
   HIGH_RISK_COOLING_SECONDS,
 } from "@/lib/security/tier1-banking-security";
 import type { BehavioralBiometricsReport } from "@/lib/security/behavioral-biometrics";
+import { evaluateSmurfingVelocity, type VelocityTransactionSample } from "@/lib/security/apex-threat-engine";
 import { speakVietnameseWarning } from "@/lib/security/push-alerts";
 import { useI18n } from "@/components/i18n/I18nProvider";
 
@@ -55,6 +56,7 @@ export interface TransferSecurityGateProps {
   activeCallInProgress: boolean;
   deviceTrusted: boolean;
   behavioralReport?: BehavioralBiometricsReport | null;
+  recentTransactions?: readonly VelocityTransactionSample[];
   geoDecision: GeoFenceDecision;
   curfewDecision: CurfewDecision;
   biometricVerified: boolean;
@@ -89,6 +91,7 @@ export default function TransferSecurityGate({
   activeCallInProgress,
   deviceTrusted,
   behavioralReport = null,
+  recentTransactions = [],
   geoDecision,
   curfewDecision,
   biometricVerified,
@@ -316,12 +319,29 @@ export default function TransferSecurityGate({
   };
 
   const behavioralAnomaly = behavioralReport?.riskLevel === "ANOMALY";
+  const smurfingReport = useMemo(
+    () =>
+      evaluateSmurfingVelocity({
+        proposedAmountVnd: amountVnd,
+        proposedRecipient: recipientAccountName || recipientAccountNumber,
+        recentTransactions,
+      }),
+    [amountVnd, recipientAccountName, recipientAccountNumber, recentTransactions],
+  );
   const guardianRequired =
-    geoDecision.triggered || dynamicRisk.requireGuardianPin || seniorShieldTriggered || behavioralAnomaly;
+    geoDecision.triggered ||
+    dynamicRisk.requireGuardianPin ||
+    seniorShieldTriggered ||
+    behavioralAnomaly ||
+    smurfingReport.requireHardLock;
   const guardianPending = guardianRequired && !guardianPinVerified;
   const delayPending = requiredDelaySec > 0 && !curfewTimerCompleted;
   const bioPending =
-    (curfewDecision.inCurfewWindow || dynamicRisk.requireBiometric || behavioralAnomaly) && !biometricVerified;
+    (curfewDecision.inCurfewWindow ||
+      dynamicRisk.requireBiometric ||
+      behavioralAnomaly ||
+      smurfingReport.triggered) &&
+    !biometricVerified;
   const antiRatPending = antiRat.triggered && !antiRatAttested;
   const allCleared = !guardianPending && !delayPending && !bioPending && !antiRatPending;
 
@@ -531,6 +551,29 @@ export default function TransferSecurityGate({
           >
             Định danh thiết bị ngay
           </button>
+        </div>
+      )}
+
+      {/* 4b. APEX 1: Cảnh báo Chia nhỏ lệnh lách ngưỡng 10 triệu (Smurfing / Velocity Shield) */}
+      {smurfingReport.triggered && (
+        <div className="mt-3 rounded-2xl border border-rose-400 bg-rose-50 p-3.5 text-rose-950">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="flex items-center gap-1.5 text-xs font-extrabold">
+              <ShieldAlert className="h-4 w-4 text-rose-600" />
+              APEX Velocity &amp; Smurfing Shield (Chống chia nhỏ lệnh lách QĐ 2345 / TT 50)
+            </p>
+            <span className="rounded-full bg-rose-600 px-2.5 py-0.5 font-mono text-[10px] font-extrabold text-white">
+              {smurfingReport.riskScore}/100 · {smurfingReport.riskLevel}
+            </span>
+          </div>
+          <p className="mt-1 text-[11px] font-semibold">{smurfingReport.summary}</p>
+          {smurfingReport.patterns.length > 0 && (
+            <ul className="mt-1.5 list-disc space-y-0.5 pl-4 text-[11px]">
+              {smurfingReport.patterns.map((p, idx) => (
+                <li key={idx}>{p}</li>
+              ))}
+            </ul>
+          )}
         </div>
       )}
 

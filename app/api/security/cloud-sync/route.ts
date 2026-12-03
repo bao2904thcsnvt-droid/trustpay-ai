@@ -4,6 +4,7 @@ import {
   readCloudSecurityEnvelope,
   saveCloudSecurityEnvelope,
 } from "@/lib/security/cloud-sync";
+import { isEncryptedVaultBlob } from "@/lib/security/e2ee-vault";
 import type { CloudSecurityEnvelope, SocSecurityEvent } from "@/lib/security/soc-store";
 
 const NO_STORE = { "cache-control": "no-store" };
@@ -43,7 +44,7 @@ function sanitizeEnvelopeInput(raw: unknown): CloudSecurityEnvelope | null {
 }
 
 /**
- * GET /api/security/cloud-sync?syncCode=... — Kéo trạng thái bảo mật đa thiết bị (Panic Lock, Senior Shield, SOC events).
+ * GET /api/security/cloud-sync?syncCode=... — Kéo trạng thái bảo mật đa thiết bị (hỗ trợ cả Zero-Knowledge E2EE AES-256-GCM).
  */
 export async function GET(req: Request) {
   const url = new URL(req.url);
@@ -55,7 +56,9 @@ export async function GET(req: Request) {
         ok: true,
         redisConfigured: isCloudSecurityRedisConfigured(),
         storageMode: isCloudSecurityRedisConfigured() ? "cloud-redis" : "local-only",
+        e2eeSupported: true,
         envelope: null,
+        encryptedEnvelope: null,
       },
       { status: 200, headers: NO_STORE },
     );
@@ -68,20 +71,22 @@ export async function GET(req: Request) {
     );
   }
 
-  const { envelope, storageMode } = await readCloudSecurityEnvelope(syncCode);
+  const { envelope, encryptedEnvelope, storageMode } = await readCloudSecurityEnvelope(syncCode);
   return NextResponse.json(
     {
       ok: true,
       redisConfigured: isCloudSecurityRedisConfigured(),
       storageMode,
+      e2ee: Boolean(encryptedEnvelope),
       envelope,
+      encryptedEnvelope,
     },
     { status: 200, headers: NO_STORE },
   );
 }
 
 /**
- * POST /api/security/cloud-sync — Đẩy trạng thái bảo mật (Panic Lock / Senior Shield / SOC events) lên Đám mây.
+ * POST /api/security/cloud-sync — Đẩy trạng thái bảo mật lên Đám mây (ưu tiên gói mã hóa đầu-cuối AES-256-GCM Zero-Knowledge).
  */
 export async function POST(req: Request) {
   let body: Record<string, unknown>;
@@ -99,21 +104,24 @@ export async function POST(req: Request) {
     );
   }
 
-  const envelope = sanitizeEnvelopeInput(body.envelope);
-  if (!envelope) {
+  const encryptedEnvelope = isEncryptedVaultBlob(body.encryptedEnvelope) ? body.encryptedEnvelope : null;
+  const envelope = encryptedEnvelope ? null : sanitizeEnvelopeInput(body.envelope);
+
+  if (!encryptedEnvelope && !envelope) {
     return NextResponse.json(
-      { ok: false, error: "Thiếu dữ liệu envelope bảo mật để đồng bộ." },
+      { ok: false, error: "Thiếu dữ liệu envelope bảo mật (hoặc gói AES-256-GCM) để đồng bộ." },
       { status: 400, headers: NO_STORE },
     );
   }
 
-  const { storageMode, keyHash } = await saveCloudSecurityEnvelope(syncCode, envelope);
+  const { storageMode, keyHash, e2ee } = await saveCloudSecurityEnvelope(syncCode, envelope, encryptedEnvelope);
   return NextResponse.json(
     {
       ok: true,
       storageMode,
+      e2ee,
       vaultFingerprint: keyHash.slice(0, 10).toUpperCase(),
-      updatedAt: envelope.updatedAt,
+      updatedAt: encryptedEnvelope?.encryptedAt ?? envelope?.updatedAt ?? new Date().toISOString(),
     },
     { status: 200, headers: NO_STORE },
   );

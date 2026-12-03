@@ -41,6 +41,9 @@ export async function GET(req?: Request) {
         sepayServerTokenConfigured: Boolean(process.env.SEPAY_API_TOKEN?.trim()),
         persistentSyncStore: isPersistentSyncStoreConfigured() ? "redis" : "memory",
         cloudSecuritySync: isCloudSecurityRedisConfigured() ? "cloud-redis" : "local-only",
+        e2eeAes256GcmEnabled: true,
+        communityThreatIntel: isCloudSecurityRedisConfigured() ? "cloud-redis" : "local-only",
+        offlinePwaSwVersion: "trustpay-ai-apex-v3",
         telegramGuardianConfigured: Boolean(
           process.env.TELEGRAM_BOT_TOKEN?.trim() && process.env.TELEGRAM_GUARDIAN_CHAT_ID?.trim(),
         ),

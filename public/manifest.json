@@ -66,6 +66,18 @@
           "type": "image/png"
         }
       ]
+    },
+    {
+      "name": "Trung tâm SOC Live",
+      "short_name": "SOC Live",
+      "url": "/soc",
+      "icons": [
+        {
+          "src": "/icons/icon-192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
     }
   ]
 }

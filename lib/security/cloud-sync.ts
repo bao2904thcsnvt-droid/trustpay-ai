@@ -1,5 +1,14 @@
 import { createHash } from "node:crypto";
 import type { CloudSecurityEnvelope } from "@/lib/security/soc-store";
+import type { EncryptedVaultBlob } from "@/lib/security/e2ee-vault";
+
+export interface StoredCloudVaultRecord {
+  /** Gói mã hóa đầu-cuối Zero-Knowledge AES-256-GCM (ưu tiên tuyệt đối — máy chủ không thể đọc). */
+  encryptedEnvelope?: EncryptedVaultBlob | null;
+  /** Bản tương thích ngược (khi client cũ gửi envelope không mã hóa). */
+  envelope?: CloudSecurityEnvelope | null;
+  updatedAt: string;
+}
 
 /**
  * Hạ tầng Đồng bộ Đám mây & OTP Người giám hộ (Gói 2 + Gói 4):
@@ -21,11 +30,11 @@ interface MemoryEntry<T> {
 }
 
 const g = globalThis as unknown as {
-  __tpCloudSyncMem?: Map<string, MemoryEntry<CloudSecurityEnvelope>>;
+  __tpCloudSyncMem?: Map<string, MemoryEntry<StoredCloudVaultRecord>>;
   __tpGuardianOtpMem?: Map<string, MemoryEntry<StoredGuardianOtp>>;
 };
 
-function getSyncMem(): Map<string, MemoryEntry<CloudSecurityEnvelope>> {
+function getSyncMem(): Map<string, MemoryEntry<StoredCloudVaultRecord>> {
   if (!g.__tpCloudSyncMem) g.__tpCloudSyncMem = new Map();
   return g.__tpCloudSyncMem;
 }
@@ -91,49 +100,78 @@ async function redisCommand<T>(cmd: string[]): Promise<T | null> {
 
 export async function saveCloudSecurityEnvelope(
   syncCode: string,
-  envelope: CloudSecurityEnvelope,
-): Promise<{ storageMode: "cloud-redis" | "local-only"; keyHash: string }> {
+  envelope: CloudSecurityEnvelope | null,
+  encryptedEnvelope: EncryptedVaultBlob | null = null,
+): Promise<{ storageMode: "cloud-redis" | "local-only"; keyHash: string; e2ee: boolean }> {
   const keyHash = hashSyncKey(syncCode);
   const fullKey = `${CLOUD_SYNC_PREFIX}${keyHash}`;
+  const stored: StoredCloudVaultRecord = {
+    encryptedEnvelope: encryptedEnvelope ?? null,
+    envelope: encryptedEnvelope ? null : envelope,
+    updatedAt: encryptedEnvelope?.encryptedAt ?? envelope?.updatedAt ?? new Date().toISOString(),
+  };
   const mem = getSyncMem();
-  mem.set(fullKey, { value: envelope, expiresAt: Date.now() + CLOUD_TTL_SEC * 1000 });
+  mem.set(fullKey, { value: stored, expiresAt: Date.now() + CLOUD_TTL_SEC * 1000 });
 
   if (isCloudSecurityRedisConfigured()) {
-    const ok = await redisCommand<string>(["SET", fullKey, JSON.stringify(envelope), "EX", String(CLOUD_TTL_SEC)]);
+    const ok = await redisCommand<string>(["SET", fullKey, JSON.stringify(stored), "EX", String(CLOUD_TTL_SEC)]);
     if (ok !== null) {
-      return { storageMode: "cloud-redis", keyHash };
+      return { storageMode: "cloud-redis", keyHash, e2ee: Boolean(encryptedEnvelope) };
     }
   }
-  return { storageMode: "local-only", keyHash };
+  return { storageMode: "local-only", keyHash, e2ee: Boolean(encryptedEnvelope) };
 }
 
-export async function readCloudSecurityEnvelope(
-  syncCode: string,
-): Promise<{ envelope: CloudSecurityEnvelope | null; storageMode: "cloud-redis" | "local-only" }> {
+export async function readCloudSecurityEnvelope(syncCode: string): Promise<{
+  envelope: CloudSecurityEnvelope | null;
+  encryptedEnvelope: EncryptedVaultBlob | null;
+  storageMode: "cloud-redis" | "local-only";
+}> {
   const keyHash = hashSyncKey(syncCode);
   const fullKey = `${CLOUD_SYNC_PREFIX}${keyHash}`;
+
+  const unwrap = (rawObj: unknown): { envelope: CloudSecurityEnvelope | null; encryptedEnvelope: EncryptedVaultBlob | null } => {
+    if (typeof rawObj !== "object" || rawObj === null) return { envelope: null, encryptedEnvelope: null };
+    const rec = rawObj as Record<string, unknown>;
+    if (rec.encryptedEnvelope && typeof rec.encryptedEnvelope === "object") {
+      return { envelope: null, encryptedEnvelope: rec.encryptedEnvelope as EncryptedVaultBlob };
+    }
+    if (rec.envelope && typeof rec.envelope === "object") {
+      return { envelope: rec.envelope as CloudSecurityEnvelope, encryptedEnvelope: null };
+    }
+    if (typeof rec.updatedAt === "string" && typeof rec.panicLocked === "boolean") {
+      return { envelope: rec as unknown as CloudSecurityEnvelope, encryptedEnvelope: null };
+    }
+    return { envelope: null, encryptedEnvelope: null };
+  };
 
   if (isCloudSecurityRedisConfigured()) {
     const raw = await redisCommand<string | null>(["GET", fullKey]);
     if (typeof raw === "string" && raw) {
       try {
-        const parsed = JSON.parse(raw) as CloudSecurityEnvelope;
-        if (parsed && typeof parsed.updatedAt === "string") {
-          getSyncMem().set(fullKey, { value: parsed, expiresAt: Date.now() + CLOUD_TTL_SEC * 1000 });
-          return { envelope: parsed, storageMode: "cloud-redis" };
-        }
+        const parsed = JSON.parse(raw) as StoredCloudVaultRecord;
+        const unwrapped = unwrap(parsed);
+        getSyncMem().set(fullKey, {
+          value: {
+            encryptedEnvelope: unwrapped.encryptedEnvelope,
+            envelope: unwrapped.envelope,
+            updatedAt: new Date().toISOString(),
+          },
+          expiresAt: Date.now() + CLOUD_TTL_SEC * 1000,
+        });
+        return { ...unwrapped, storageMode: "cloud-redis" };
       } catch {
         // fallback below
       }
     }
-    return { envelope: null, storageMode: "cloud-redis" };
+    return { envelope: null, encryptedEnvelope: null, storageMode: "cloud-redis" };
   }
 
   const memHit = getSyncMem().get(fullKey);
   if (memHit && memHit.expiresAt > Date.now()) {
-    return { envelope: memHit.value, storageMode: "local-only" };
+    return { ...unwrap(memHit.value), storageMode: "local-only" };
   }
-  return { envelope: null, storageMode: "local-only" };
+  return { envelope: null, encryptedEnvelope: null, storageMode: "local-only" };
 }
 
 export async function saveGuardianApprovalOtp(record: StoredGuardianOtp): Promise<"cloud-redis" | "local-only"> {

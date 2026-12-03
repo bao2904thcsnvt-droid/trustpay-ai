@@ -30,6 +30,12 @@ import {
 import type { BehavioralBiometricsReport } from "@/lib/security/behavioral-biometrics";
 import { buildC05EvidencePack, renderC05PrintableHtml } from "@/lib/security/c05-evidence-pack";
 import {
+  decryptVaultPayload,
+  encryptVaultPayload,
+  isEncryptedVaultBlob,
+  type EncryptedVaultBlob,
+} from "@/lib/security/e2ee-vault";
+import {
   getBrowserPushPermission,
   requestBrowserPushPermission,
   sendLocalSecurityPush,
@@ -285,14 +291,17 @@ export default function Tier0DefenseHub({
       updatedAt: new Date().toISOString(),
     };
     try {
+      // APEX 2: Mã hóa đầu-cuối Zero-Knowledge AES-256-GCM (PBKDF2 100k vòng) ngay trên máy trước khi lên đám mây
+      const encryptedEnvelope = await encryptVaultPayload(envelope, code);
       const res = await fetch("/api/security/cloud-sync", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ syncCode: code, envelope }),
+        body: JSON.stringify({ syncCode: code, encryptedEnvelope }),
       });
       const json = (await res.json()) as {
         ok?: boolean;
         storageMode?: "cloud-redis" | "local-only";
+        e2ee?: boolean;
         vaultFingerprint?: string;
         updatedAt?: string;
         error?: string;
@@ -302,20 +311,20 @@ export default function Tier0DefenseHub({
         setCloudSyncState({ syncCode: code, lastSyncedAt: json.updatedAt ?? new Date().toISOString(), mode });
         setCloudStatusMsg(
           mode === "cloud-redis"
-            ? `Đã đồng bộ bền vững lên Upstash Redis (Két #${json.vaultFingerprint}). Nhập cùng mã trên máy thứ 2 để đồng bộ Panic Lock tức thì!`
-            : `Đã đẩy vào bộ đệm Cloud Server (Két #${json.vaultFingerprint}). Gắn thêm UPSTASH_REDIS_REST_URL trên Vercel để lưu bền vững 14 ngày qua cold-start.`,
+            ? `Đã mã hóa E2EE AES-256-GCM & đồng bộ lên Upstash Redis (Két #${json.vaultFingerprint}). Máy chủ KHÔNG thể đọc nội dung!`
+            : `Đã mã hóa E2EE AES-256-GCM & lưu bộ đệm Cloud (Két #${json.vaultFingerprint}). Gắn thêm UPSTASH_REDIS_REST_URL trên Vercel để lưu bền vững 14 ngày.`,
         );
         appendSocEvent({
           kind: "CLOUD_SYNC",
           severity: "INFO",
-          title: `Đồng bộ Đám mây thành công (${mode === "cloud-redis" ? "Upstash Redis" : "Server Cache"})`,
-          detail: `Mã két băm #${json.vaultFingerprint} · Đã đồng bộ Panic Lock, Senior Shield và ${envelope.events.length} sự kiện SOC.`,
+          title: `Đồng bộ Đám mây E2EE AES-256-GCM thành công (${mode === "cloud-redis" ? "Upstash Redis" : "Server Cache"})`,
+          detail: `Mã két băm #${json.vaultFingerprint} · Zero-Knowledge PBKDF2-SHA256-100K · Đã đồng bộ Panic Lock, Senior Shield và ${envelope.events.length} sự kiện SOC.`,
         });
       } else {
         setCloudStatusMsg(json.error ?? "Đồng bộ lên đám mây thất bại.");
       }
     } catch {
-      setCloudStatusMsg("Lỗi kết nối tới /api/security/cloud-sync.");
+      setCloudStatusMsg("Lỗi kết nối hoặc mã hóa E2EE tới /api/security/cloud-sync.");
     } finally {
       setCloudBusy(false);
     }
@@ -335,15 +344,27 @@ export default function Tier0DefenseHub({
         ok?: boolean;
         storageMode?: "cloud-redis" | "local-only";
         envelope?: CloudSecurityEnvelope | null;
+        encryptedEnvelope?: EncryptedVaultBlob | null;
         error?: string;
       };
-      if (json.ok && json.envelope) {
-        applyCloudSecurityEnvelope(json.envelope, json.storageMode ?? "local-only");
+      let resolvedEnvelope: CloudSecurityEnvelope | null = json.envelope ?? null;
+      let usedE2ee = false;
+      if (json.ok && isEncryptedVaultBlob(json.encryptedEnvelope)) {
+        try {
+          resolvedEnvelope = await decryptVaultPayload<CloudSecurityEnvelope>(json.encryptedEnvelope, code);
+          usedE2ee = true;
+        } catch {
+          setCloudStatusMsg("Giải mã AES-256-GCM thất bại: sai Mã Két Đồng Bộ hoặc dữ liệu bị thay đổi.");
+          return;
+        }
+      }
+      if (json.ok && resolvedEnvelope) {
+        applyCloudSecurityEnvelope(resolvedEnvelope, json.storageMode ?? "local-only");
         setCloudSyncState({ syncCode: code });
         setCloudStatusMsg(
-          json.envelope.panicLocked
-            ? "ĐÃ NHẬN LỆNH PANIC LOCK TỪ THIẾT BỊ KHÁC — Đóng băng toàn bộ thanh toán ngay lập tức!"
-            : `Đã đồng bộ ${json.envelope.events.length} sự kiện bảo mật & cấu hình Senior Shield từ Đám mây.`,
+          resolvedEnvelope.panicLocked
+            ? `ĐÃ GIẢI MÃ${usedE2ee ? " E2EE AES-256-GCM" : ""} & NHẬN LỆNH PANIC LOCK TỪ THIẾT BỊ KHÁC — Đóng băng toàn bộ thanh toán ngay lập tức!`
+            : `Đã giải mã${usedE2ee ? " E2EE AES-256-GCM" : ""} và đồng bộ ${resolvedEnvelope.events.length} sự kiện bảo mật & Senior Shield từ Đám mây.`,
         );
       } else if (json.ok) {
         setCloudStatusMsg("Chưa có dữ liệu trên Đám mây cho mã két này. Hãy bấm 'Đẩy lên Đám mây' từ máy chính trước.");

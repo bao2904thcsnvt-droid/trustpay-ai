@@ -172,6 +172,7 @@ export default function RealPaymentHandoff({
   const [desktopNote, setDesktopNote] = useState(false);
   const [momoGuideOpen, setMomoGuideOpen] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [copiedField, setCopiedField] = useState<"stk" | "amount" | "memo" | null>(null);
   const [ocrScanning, setOcrScanning] = useState(false);
   const [ocrAmountText, setOcrAmountText] = useState<string | null>(null);
   const [ocrNotice, setOcrNotice] = useState<string | null>(null);
@@ -368,10 +369,20 @@ export default function RealPaymentHandoff({
     }
   };
 
+  const handleCopySingleField = async (field: "stk" | "amount" | "memo", value: string) => {
+    const ok = await copyText(value);
+    onCopied(ok);
+    if (ok) {
+      setCopiedField(field);
+      window.setTimeout(() => setCopiedField((cur) => (cur === field ? null : cur)), 1800);
+    }
+  };
+
   const handleOpenBank = (event: ReactMouseEvent<HTMLAnchorElement>) => {
     if (isMobileDevice()) {
       setDesktopNote(false);
-      return; // Để trình duyệt mở VietQR DeepLink → app ngân hàng.
+      // Chuyển hướng top-level (không mở popup mới) để iOS Safari & Android Chrome không chặn Universal Link
+      return;
     }
     event.preventDefault();
     setDesktopNote(true);
@@ -380,8 +391,9 @@ export default function RealPaymentHandoff({
 
   const handleOpenMomo = () => {
     setMomoGuideOpen(true);
+    void copyText(copyLines);
     if (isMobileDevice()) {
-      window.location.href = "momo://";
+      window.location.assign("momo://");
     }
   };
 
@@ -632,9 +644,47 @@ export default function RealPaymentHandoff({
             </select>
           </label>
 
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => void handleCopySingleField("stk", payee.accountNumber)}
+              className="inline-flex cursor-pointer items-center gap-1 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] font-bold text-slate-700 transition-colors hover:border-pink-300 hover:bg-pink-50 hover:text-[#a50064]"
+            >
+              {copiedField === "stk" ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
+              <span>{copiedField === "stk" ? "Đã chép STK" : "Chép STK"}</span>
+            </button>
+            {qrAmount !== null && (
+              <button
+                type="button"
+                onClick={() => void handleCopySingleField("amount", String(qrAmount))}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] font-bold text-slate-700 transition-colors hover:border-pink-300 hover:bg-pink-50 hover:text-[#a50064]"
+              >
+                {copiedField === "amount" ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
+                <span>{copiedField === "amount" ? "Đã chép số tiền" : "Chép Số tiền"}</span>
+              </button>
+            )}
+            {debouncedMemo && (
+              <button
+                type="button"
+                onClick={() => void handleCopySingleField("memo", debouncedMemo)}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] font-bold text-slate-700 transition-colors hover:border-pink-300 hover:bg-pink-50 hover:text-[#a50064]"
+              >
+                {copiedField === "memo" ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
+                <span>{copiedField === "memo" ? "Đã chép nội dung" : "Chép Nội dung"}</span>
+              </button>
+            )}
+            {selfCheck?.ok && (
+              <span className="ml-auto inline-flex items-center gap-1 rounded-xl border border-emerald-200 bg-emerald-50 px-2.5 py-1 font-mono text-[10px] font-extrabold text-emerald-800">
+                <ShieldCheck className="h-3 w-3" />
+                CRC-16: {selfCheck.crc}
+              </span>
+            )}
+          </div>
+
           <div className="grid grid-cols-1 gap-2 lg:grid-cols-3">
             <a
               href={deeplink}
+              rel="noopener noreferrer"
               onClick={handleOpenBank}
               className={`${buttonBase} bg-gradient-to-r from-[#a50064] to-[#d82d8b] text-white shadow-md shadow-[#a50064]/25 hover:brightness-110`}
             >

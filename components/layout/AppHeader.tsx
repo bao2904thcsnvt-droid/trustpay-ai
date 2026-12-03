@@ -60,6 +60,9 @@ export interface AppHeaderProps {
   /** Công tắc phụ kín đáo trong Cài đặt: bật/tắt dữ liệu mẫu (tắt mặc định). */
   demoMode?: boolean;
   onToggleDemoMode?: (enabled: boolean) => void;
+  /** Khóa khẩn cấp 1-chạm (Panic Lock) đóng băng toàn bộ thanh toán ngay lập tức. */
+  panicLocked?: boolean;
+  onPanicLock?: () => void;
 }
 
 /**
@@ -87,6 +90,8 @@ export default function AppHeader({
   isBankLinked = false,
   demoMode = false,
   onToggleDemoMode,
+  panicLocked = false,
+  onPanicLock,
 }: AppHeaderProps) {
   const { t } = useI18n();
   const theme = useResolvedTheme();
@@ -320,6 +325,25 @@ export default function AppHeader({
             <Activity className="h-3.5 w-3.5 text-sky-400" />
             <span className="whitespace-nowrap">SOC Live</span>
           </Link>
+
+          {onPanicLock && (
+            <button
+              type="button"
+              onClick={onPanicLock}
+              aria-pressed={panicLocked}
+              title="Khóa khẩn cấp 1-chạm (Panic Lock): đóng băng ngay lập tức toàn bộ luồng chuyển tiền & báo /soc"
+              className={`inline-flex min-h-10 shrink-0 cursor-pointer items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-extrabold transition-all ${
+                panicLocked
+                  ? "animate-pulse border-rose-400 bg-rose-600 text-white shadow-md shadow-rose-600/40"
+                  : "border-rose-500/45 bg-rose-950/75 text-rose-200 hover:border-rose-400 hover:bg-rose-600 hover:text-white"
+              }`}
+            >
+              <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+              <span className="whitespace-nowrap">
+                {panicLocked ? "ĐANG KHÓA KHẨN CẤP" : "Khóa khẩn cấp"}
+              </span>
+            </button>
+          )}
 
           <div className="hidden items-center gap-2 lg:flex">
             {/* Từ 1536px mới đủ chỗ cho cả nhóm nút; nhỏ hơn thì gom vào menu ⋯ (không tràn màn hình). */}

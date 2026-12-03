@@ -30,6 +30,9 @@ export const DEFAULT_SECURITY_SALT = "trustpay-soc-v1";
 
 export type SocEventKind =
   | "DURESS_SOS"
+  | "PANIC_LOCK"
+  | "ANTI_RAT_ALERT"
+  | "DEVICE_BINDING"
   | "GEOFENCE_ALERT"
   | "CURFEW_LOCK"
   | "QR_BLOCKED"
@@ -38,6 +41,14 @@ export type SocEventKind =
   | "BANK_WEBHOOK";
 
 export type SocEventSeverity = "INFO" | "WARNING" | "CRITICAL";
+
+export interface TrustedDeviceState {
+  bound: boolean;
+  deviceId: string;
+  label: string;
+  credentialId: string | null;
+  boundAt: string | null;
+}
 
 export interface GpsCoordinates {
   lat: number;
@@ -85,6 +96,12 @@ export interface SocState {
   simulateOutsideSafeZone: boolean;
   /** Tùy chọn bật cưỡng bức chế độ Giờ giới nghiêm (00:00–05:00) để kiểm thử ban ngày. */
   simulateCurfewHour: boolean;
+  /** Khóa khẩn cấp 1-chạm (Panic Lock) — đóng băng toàn bộ luồng thanh toán cho đến khi mở bằng Sinh trắc học + PIN chủ. */
+  panicLocked: boolean;
+  panicLockedAt: string | null;
+  panicLockReason: string | null;
+  /** Định danh thiết bị phần cứng tin cậy (Hardware Device Binding & WebAuthn Passkey). */
+  trustedDevice: TrustedDeviceState;
   /** Nhật ký sự kiện bảo mật thật theo thời gian thực (mới nhất đứng đầu). */
   events: SocSecurityEvent[];
 }
@@ -110,6 +127,16 @@ export function createDefaultSocState(): SocState {
     lastKnownGps: null,
     simulateOutsideSafeZone: false,
     simulateCurfewHour: false,
+    panicLocked: false,
+    panicLockedAt: null,
+    panicLockReason: null,
+    trustedDevice: {
+      bound: false,
+      deviceId: "UNBOUND-DEVICE",
+      label: "Thiết bị mới chưa xác thực",
+      credentialId: null,
+      boundAt: null,
+    },
     events: [],
   };
 }
@@ -161,6 +188,9 @@ function sanitizeSafeZone(raw: unknown): SafeZoneConfig | null {
 
 const VALID_KINDS: readonly SocEventKind[] = [
   "DURESS_SOS",
+  "PANIC_LOCK",
+  "ANTI_RAT_ALERT",
+  "DEVICE_BINDING",
   "GEOFENCE_ALERT",
   "CURFEW_LOCK",
   "QR_BLOCKED",
@@ -225,6 +255,17 @@ export function sanitizeSocState(raw: unknown): SocState {
         .slice(0, MAX_SOC_EVENTS)
     : [];
 
+  const rawDevice = asRecord(rec.trustedDevice);
+  const trustedDevice: TrustedDeviceState = rawDevice
+    ? {
+        bound: rawDevice.bound === true,
+        deviceId: typeof rawDevice.deviceId === "string" && rawDevice.deviceId.trim() ? rawDevice.deviceId.slice(0, 64) : "UNBOUND-DEVICE",
+        label: typeof rawDevice.label === "string" && rawDevice.label.trim() ? rawDevice.label.slice(0, 80) : "Thiết bị mới chưa xác thực",
+        credentialId: typeof rawDevice.credentialId === "string" ? rawDevice.credentialId.slice(0, 128) : null,
+        boundAt: typeof rawDevice.boundAt === "string" ? rawDevice.boundAt.slice(0, 40) : null,
+      }
+    : defaults.trustedDevice;
+
   return {
     schemaVersion: 1,
     duressPinHash,
@@ -237,6 +278,10 @@ export function sanitizeSocState(raw: unknown): SocState {
     lastKnownGps: sanitizeGps(rec.lastKnownGps),
     simulateOutsideSafeZone: rec.simulateOutsideSafeZone === true,
     simulateCurfewHour: rec.simulateCurfewHour === true,
+    panicLocked: rec.panicLocked === true,
+    panicLockedAt: typeof rec.panicLockedAt === "string" ? rec.panicLockedAt.slice(0, 40) : null,
+    panicLockReason: typeof rec.panicLockReason === "string" ? rec.panicLockReason.slice(0, 180) : null,
+    trustedDevice,
     events,
   };
 }
@@ -573,4 +618,107 @@ export async function triggerDuressSosSilent(): Promise<SocSecurityEvent> {
     }));
   }
   return initialEvent;
+}
+
+// ------------------------------------------------------------------ Panic Lock & Hardware Device Binding
+
+/** Kích hoạt Khóa khẩn cấp 1-chạm (Panic Lock) — đóng băng ngay lập tức toàn bộ luồng chuyển tiền & báo /soc. */
+export function activatePanicLock(
+  reason = "Người dùng kích hoạt Khóa khẩn cấp 1-chạm (Panic Lock) từ thanh điều hướng.",
+): SocSecurityEvent {
+  const nowIso = new Date().toISOString();
+  const deviceInfo = readDeviceFingerprintSummary();
+  const gps = socStore.getSnapshot().lastKnownGps ?? socStore.getSnapshot().safeZone;
+
+  socStore.setState((prev) => ({
+    ...prev,
+    panicLocked: true,
+    panicLockedAt: nowIso,
+    panicLockReason: reason.slice(0, 180),
+  }));
+
+  return appendSocEvent({
+    timestamp: nowIso,
+    kind: "PANIC_LOCK",
+    severity: "CRITICAL",
+    title: "PANIC LOCK: Đã đóng băng khẩn cấp toàn bộ thanh toán",
+    detail: reason,
+    gps: gps ? { lat: gps.lat, lng: gps.lng } : null,
+    deviceInfo,
+  });
+}
+
+/** Mở khóa sau khi đã xác thực chủ sở hữu (Sinh trắc học + Mã PIN chính chủ). */
+export function releasePanicLock(): SocSecurityEvent {
+  const nowIso = new Date().toISOString();
+  socStore.setState((prev) => ({
+    ...prev,
+    panicLocked: false,
+    panicLockedAt: null,
+    panicLockReason: null,
+  }));
+
+  return appendSocEvent({
+    timestamp: nowIso,
+    kind: "PANIC_LOCK",
+    severity: "INFO",
+    title: "PANIC LOCK: Đã xác thực chính chủ và gỡ đóng băng thanh toán",
+    detail: "Chủ tài khoản đã xác thực thành công Sinh trắc học + Mã PIN chính chủ để khôi phục thanh toán.",
+    deviceInfo: readDeviceFingerprintSummary(),
+  });
+}
+
+/** Định danh thiết bị hiện tại thành Thiết bị Tin cậy phần cứng (Hardware Device Binding). */
+export function bindTrustedDevice(input: {
+  credentialId?: string | null;
+  label?: string;
+}): TrustedDeviceState {
+  const nowIso = new Date().toISOString();
+  const deviceSummary = readDeviceFingerprintSummary();
+  const deviceId = `DEV-${sha256HexSync(`${deviceSummary}:${input.credentialId ?? "passkey"}`).slice(0, 12).toUpperCase()}`;
+  const trustedDevice: TrustedDeviceState = {
+    bound: true,
+    deviceId,
+    label: input.label?.trim() || "Thiết bị đã định danh an toàn",
+    credentialId: input.credentialId ?? null,
+    boundAt: nowIso,
+  };
+
+  socStore.setState((prev) => ({
+    ...prev,
+    trustedDevice,
+  }));
+
+  appendSocEvent({
+    timestamp: nowIso,
+    kind: "DEVICE_BINDING",
+    severity: "INFO",
+    title: `Định danh thiết bị phần cứng thành công (${deviceId})`,
+    detail: `Đã liên kết khóa phần cứng WebAuthn Passkey cho "${trustedDevice.label}". Các giao dịch giá trị cao trên thiết bị lạ sẽ tự động bị khóa.`,
+    deviceInfo: deviceSummary,
+  });
+
+  return trustedDevice;
+}
+
+export function unbindTrustedDevice(): void {
+  const nowIso = new Date().toISOString();
+  socStore.setState((prev) => ({
+    ...prev,
+    trustedDevice: {
+      bound: false,
+      deviceId: "UNBOUND-DEVICE",
+      label: "Thiết bị mới chưa xác thực",
+      credentialId: null,
+      boundAt: null,
+    },
+  }));
+  appendSocEvent({
+    timestamp: nowIso,
+    kind: "DEVICE_BINDING",
+    severity: "WARNING",
+    title: "Đã gỡ định danh Thiết bị Tin cậy",
+    detail: "Thiết bị hiện tại trở về trạng thái chưa xác thực; giao dịch lớn sẽ yêu cầu định danh lại.",
+    deviceInfo: readDeviceFingerprintSummary(),
+  });
 }

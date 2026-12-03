@@ -5,7 +5,10 @@ import Link from "next/link";
 import {
   Activity,
   ArrowLeft,
+  Cloud,
+  Download,
   ExternalLink,
+  Fingerprint,
   Landmark,
   Lock,
   MapPin,
@@ -22,6 +25,7 @@ import { useHasMounted } from "@/lib/hooks/use-has-mounted";
 import { useHubState } from "@/lib/hub/hub-store";
 import { useWalletState } from "@/lib/wallet/wallet-store";
 import { useAuditState, verifyChainSync } from "@/lib/audit-chain";
+import { sha256HexSync } from "@/lib/crypto/sha256";
 import {
   BIOMETRIC_DAILY_CUMULATIVE_THRESHOLD_VND,
   BIOMETRIC_SINGLE_TXN_THRESHOLD_VND,
@@ -44,6 +48,8 @@ interface HealthStatusPayload {
   ok: boolean;
   service: string;
   mode: string;
+  turnstileEnabled?: boolean;
+  cfProtected?: boolean;
   compliance: {
     circular: string;
     singleTxnThresholdVnd: number;
@@ -57,6 +63,8 @@ interface HealthStatusPayload {
     sepayServerTokenConfigured: boolean;
     persistentSyncStore: "redis" | "memory";
     rateLimitEnabled: boolean;
+    turnstileServerConfigured?: boolean;
+    trustCfHeaders?: boolean;
   };
   timestamp: string;
 }
@@ -157,6 +165,44 @@ export default function SocLiveDashboardPage() {
   const latestSos = hasMounted ? soc.events.find((ev) => ev.kind === "DURESS_SOS") ?? null : null;
   const currentVnHour = hasMounted ? getVietnamHour() : 12;
   const inCurfew = (currentVnHour >= 0 && currentVnHour < 5) || (hasMounted && soc.simulateCurfewHour);
+  const deviceTrusted = hasMounted && (soc.trustedDevice.bound || Boolean(hub.appLock.passkeyId));
+
+  const handleDownloadAuditCertificate = () => {
+    const issuedAt = new Date().toISOString();
+    const payloadCore = {
+      service: "trustpay-ai",
+      certificateType: "SHA256_TAMPER_EVIDENT_AUDIT_LEDGER",
+      issuedAt,
+      chainVerification: chainCheck,
+      securityPosture: {
+        panicLocked: soc.panicLocked,
+        duressActive: soc.duressActive,
+        trustedDeviceBound: deviceTrusted,
+        trustedDeviceId: soc.trustedDevice.deviceId,
+        cloudflareTurnstileEnabled: Boolean(health?.turnstileEnabled),
+        cloudflareEdgeProtected: Boolean(health?.cfProtected),
+        webhookSecured: Boolean(health?.engines.webhookSecured),
+        circular50ThresholdVnd: BIOMETRIC_SINGLE_TXN_THRESHOLD_VND,
+      },
+      socEventsCount: soc.events.length,
+      recentSocEvents: soc.events.slice(0, 30),
+      auditChainEntries: audit.entries,
+    };
+    const certificateDigestSha256 = sha256HexSync(JSON.stringify(payloadCore));
+    const bundle = {
+      ...payloadCore,
+      certificateDigestSha256,
+    };
+    const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `trustpay-sha256-audit-${issuedAt.slice(0, 10)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
 
   return (
     <div className="min-h-screen bg-[#090D16] text-[#F8FAFC]">
@@ -187,6 +233,14 @@ export default function SocLiveDashboardPage() {
           <div className="flex items-center gap-2">
             <button
               type="button"
+              onClick={handleDownloadAuditCertificate}
+              className="inline-flex min-h-10 cursor-pointer items-center gap-1.5 rounded-xl border border-[rgba(16,185,129,0.45)] bg-[rgba(16,185,129,0.16)] px-3 py-2 text-xs font-extrabold text-[#6EE7B7] transition-colors hover:bg-[rgba(16,185,129,0.28)]"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>Tải Chứng Từ SHA-256</span>
+            </button>
+            <button
+              type="button"
               onClick={() => void fetchLiveStatus()}
               disabled={refreshing}
               className="inline-flex min-h-10 cursor-pointer items-center gap-1.5 rounded-xl border border-[rgba(56,189,248,0.4)] bg-[rgba(14,165,233,0.15)] px-3 py-2 text-xs font-extrabold text-[#BAE6FD] transition-colors hover:bg-[rgba(14,165,233,0.25)] disabled:opacity-50"
@@ -199,6 +253,85 @@ export default function SocLiveDashboardPage() {
       </header>
 
       <main className="mx-auto max-w-7xl space-y-6 px-4 py-6 sm:px-6 lg:px-8">
+        {/* THANH TRẠNG THÁI CLOUDFLARE WAF/TURNSTILE · PANIC LOCK · HARDWARE DEVICE BINDING */}
+        <section
+          aria-label="Trạng thái lớp bảo vệ biên Cloudflare, Panic Lock và Thiết bị phần cứng"
+          className="grid grid-cols-1 gap-3 sm:grid-cols-3"
+        >
+          <div className="rounded-2xl border border-[rgba(56,189,248,0.28)] bg-[#0F172A] p-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-xs font-extrabold text-[#E2E8F0]">
+                <Cloud className="h-4 w-4 text-[#38BDF8]" />
+                Cloudflare WAF &amp; Turnstile
+              </span>
+              <span
+                className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-extrabold ${
+                  health?.turnstileEnabled
+                    ? "bg-[rgba(16,185,129,0.22)] text-[#6EE7B7]"
+                    : "bg-[rgba(245,158,11,0.2)] text-[#FDE68A]"
+                }`}
+              >
+                {health?.turnstileEnabled ? "FAIL-CLOSED ON" : "LOCAL BYPASS"}
+              </span>
+            </div>
+            <p className="mt-1.5 text-[11px] text-[#94A3B8]">
+              Edge Proxy (`cf-ray`): <strong className="text-white">{health?.cfProtected ? "Đang bọc Cloudflare" : "Direct / Vercel Edge"}</strong> ·
+              Webhook `/api/bank/sync`: <strong className="text-[#6EE7B7]">{health?.engines.webhookSecured ? "Đã ký bí mật" : "Chế độ mở"}</strong>.
+            </p>
+          </div>
+
+          <div
+            className={`rounded-2xl border p-3.5 ${
+              hasMounted && soc.panicLocked
+                ? "border-[#F43F5E] bg-[rgba(136,19,55,0.4)]"
+                : "border-[rgba(255,255,255,0.12)] bg-[#0F172A]"
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-xs font-extrabold text-[#E2E8F0]">
+                <ShieldAlert className={`h-4 w-4 ${hasMounted && soc.panicLocked ? "animate-pulse text-[#FB7185]" : "text-[#94A3B8]"}`} />
+                Khóa Khẩn Cấp (Panic Lock)
+              </span>
+              <span
+                className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-extrabold ${
+                  hasMounted && soc.panicLocked
+                    ? "bg-[#E11D48] text-white"
+                    : "bg-[rgba(16,185,129,0.2)] text-[#6EE7B7]"
+                }`}
+              >
+                {hasMounted && soc.panicLocked ? "ĐANG ĐÓNG BĂNG" : "BÌNH THƯỜNG"}
+              </span>
+            </div>
+            <p className="mt-1.5 text-[11px] text-[#94A3B8]">
+              {hasMounted && soc.panicLocked
+                ? `Kích hoạt lúc ${formatTimeVi(soc.panicLockedAt ?? "")}. Toàn bộ thanh toán đang khóa cứng.`
+                : "Sẵn sàng đóng băng toàn bộ thanh toán bằng 1 chạm từ thanh Header."}
+            </p>
+          </div>
+
+          <div className="rounded-2xl border border-[rgba(255,255,255,0.12)] bg-[#0F172A] p-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-xs font-extrabold text-[#E2E8F0]">
+                <Fingerprint className="h-4 w-4 text-[#A78BFA]" />
+                Định danh Thiết bị Phần cứng
+              </span>
+              <span
+                className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-extrabold ${
+                  deviceTrusted
+                    ? "bg-[rgba(16,185,129,0.22)] text-[#6EE7B7]"
+                    : "bg-[rgba(245,158,11,0.2)] text-[#FDE68A]"
+                }`}
+              >
+                {deviceTrusted ? "ĐÃ ĐỊNH DANH" : "CHƯA XÁC THỰC"}
+              </span>
+            </div>
+            <p className="mt-1.5 font-mono text-[11px] text-[#94A3B8]">
+              ID: <strong className="text-white">{hasMounted ? soc.trustedDevice.deviceId : "—"}</strong> · Danh bạ Tin cậy:{" "}
+              <strong className="text-[#6EE7B7]">{hasMounted ? hub.trustedPayees.filter((p) => !p.demo).length : 0}</strong> TK.
+            </p>
+          </div>
+        </section>
+
         {/* CẢNH BÁO ĐỎ KHẨN CẤP KHI KÍCH HOẠT KÉT SẮT MỒI (DURESS PIN SOS) */}
         {hasMounted && (soc.duressActive || latestSos) && (
           <section

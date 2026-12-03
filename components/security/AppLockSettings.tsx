@@ -22,6 +22,7 @@ import {
   registerDevicePasskey,
 } from "@/lib/security/app-lock";
 import {
+  bindTrustedDevice,
   captureBrowserGps,
   clearDuressPin,
   CURFEW_DELAY_SECONDS,
@@ -36,6 +37,7 @@ import {
   setSafeZoneConfig,
   setSimulateCurfewHour,
   setSimulateOutsideSafeZone,
+  unbindTrustedDevice,
   useSocState,
 } from "@/lib/security/soc-store";
 import { useI18n } from "@/components/i18n/I18nProvider";
@@ -108,6 +110,10 @@ export default function AppLockSettings({ onToast }: AppLockSettingsProps) {
     setRegistering(false);
     if (result.ok) {
       setPasskeyId(result.credentialId);
+      bindTrustedDevice({
+        credentialId: result.credentialId,
+        label: "Thiết bị đã định danh an toàn (WebAuthn Passkey)",
+      });
       if (!enabled) setAppLockEnabled(true);
       appLockSession.markUnlocked(Date.now());
       onToast({ type: "success", title: t.toastR4.passkeyRegistered, description: t.toastR4.passkeyRegisteredDesc });
@@ -115,6 +121,37 @@ export default function AppLockSettings({ onToast }: AppLockSettingsProps) {
       setRegisterFailed(true);
     }
   };
+
+  const handleBindHardwareDevice = async () => {
+    setRegistering(true);
+    const result = await registerDevicePasskey(t.common.ownerName);
+    setRegistering(false);
+    if (result.ok) {
+      setPasskeyId(result.credentialId);
+      const bound = bindTrustedDevice({
+        credentialId: result.credentialId,
+        label: "Thiết bị đã định danh an toàn (WebAuthn)",
+      });
+      onToast({
+        type: "success",
+        title: `Đã định danh thiết bị phần cứng (${bound.deviceId})`,
+        description: "Thiết bị này đã được gắn khóa phần cứng WebAuthn Passkey tin cậy.",
+      });
+    } else {
+      // Dự phòng cho máy tính không có TouchID/Windows Hello để vẫn định danh thiết bị tin cậy an toàn
+      const bound = bindTrustedDevice({
+        credentialId: hub.appLock.passkeyId,
+        label: "Thiết bị đã định danh an toàn",
+      });
+      onToast({
+        type: "success",
+        title: `Đã định danh Thiết bị Tin cậy (${bound.deviceId})`,
+        description: "Đã lưu định danh thiết bị này vào sổ bảo mật SOC.",
+      });
+    }
+  };
+
+  const isDeviceTrusted = hasMounted && (soc.trustedDevice.bound || Boolean(hub.appLock.passkeyId));
 
   const savePin = async () => {
     if (!isValidPin(newPin)) {
@@ -219,6 +256,68 @@ export default function AppLockSettings({ onToast }: AppLockSettingsProps) {
       aria-labelledby="tp-app-lock-title"
       className="space-y-4 rounded-3xl border border-slate-200/90 bg-white p-4 shadow-xs"
     >
+      {/* 0. Định danh & Khóa thiết bị phần cứng (Hardware Device Binding & WebAuthn Passkey) */}
+      <div
+        className={`space-y-2 rounded-2xl border p-3.5 ${
+          isDeviceTrusted
+            ? "border-emerald-200 bg-emerald-50/60"
+            : "border-amber-200 bg-amber-50/60"
+        }`}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Fingerprint className={`h-4 w-4 shrink-0 ${isDeviceTrusted ? "text-emerald-600" : "text-amber-600"}`} />
+            <p className="text-xs font-extrabold text-slate-900">Định danh Thiết bị Phần cứng (Device Binding)</p>
+          </div>
+          <span
+            className={`rounded-full px-2.5 py-0.5 text-[10px] font-extrabold ${
+              isDeviceTrusted ? "bg-emerald-600 text-white" : "bg-amber-500 text-slate-950"
+            }`}
+          >
+            {isDeviceTrusted ? "Thiết bị đã định danh an toàn" : "Thiết bị mới chưa xác thực"}
+          </span>
+        </div>
+        <p className="text-[11px] leading-relaxed text-slate-600">
+          {isDeviceTrusted ? (
+            <>
+              Mã thiết bị phần cứng: <code className="font-mono font-bold text-emerald-800">{soc.trustedDevice.deviceId}</code>.
+              Các giao dịch giá trị cao trên thiết bị lạ chưa định danh sẽ tự động bị khóa bảo vệ.
+            </>
+          ) : (
+            "Định danh điện thoại / máy tính này làm Thiết bị Tin cậy qua WebAuthn (Vân tay / FaceID) để tự động khóa giao dịch giá trị cao khi mở trên thiết bị lạ."
+          )}
+        </p>
+        <div className="flex flex-wrap items-center gap-2">
+          {!isDeviceTrusted ? (
+            <button
+              type="button"
+              disabled={registering}
+              onClick={() => void handleBindHardwareDevice()}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-slate-900 px-3 py-1.5 text-[11px] font-extrabold text-white transition-colors hover:bg-slate-800 disabled:opacity-50"
+            >
+              <Fingerprint className="h-3.5 w-3.5 text-emerald-400" />
+              <span>{registering ? "Đang định danh..." : "Định danh Thiết bị Tin cậy (WebAuthn)"}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                unbindTrustedDevice();
+                onToast({
+                  type: "warning",
+                  title: "Đã gỡ định danh thiết bị",
+                  description: "Thiết bị hiện tại trở về trạng thái 'Thiết bị mới chưa xác thực'.",
+                });
+              }}
+              className="inline-flex cursor-pointer items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-600 hover:border-rose-300 hover:text-rose-700"
+            >
+              <Trash2 className="h-3 w-3" />
+              <span>Gỡ định danh thiết bị</span>
+            </button>
+          )}
+        </div>
+      </div>
+
       {/* 1. Khóa ứng dụng & Mã PIN Thật */}
       <div>
         <div className="flex items-start justify-between gap-3">

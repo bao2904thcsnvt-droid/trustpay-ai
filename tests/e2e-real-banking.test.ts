@@ -28,6 +28,8 @@ import {
   verifyTurnstileToken,
 } from "../lib/cloudflare";
 import {
+  activatePanicLock,
+  bindTrustedDevice,
   computeDistanceMeters,
   createDecoyLinkedAccount,
   CURFEW_DELAY_SECONDS,
@@ -36,14 +38,23 @@ import {
   evaluateCurfewTimeLock,
   evaluateGeoFence,
   hashSecurityPin,
+  releasePanicLock,
   SAFE_ZONE_RADIUS_METERS,
   setDuressActive,
   setDuressPin,
   socStore,
   triggerDuressSosSilent,
+  unbindTrustedDevice,
   verifyDuressPin,
   verifyGuardianPin,
 } from "../lib/security/soc-store";
+import {
+  ANTI_RAT_COOLING_SECONDS,
+  evaluateAntiRatSignals,
+  evaluateDynamicBankingRisk,
+  evaluateMuleRadar,
+  HIGH_RISK_COOLING_SECONDS,
+} from "../lib/security/tier1-banking-security";
 import { createRealWalletState } from "../lib/wallet/defaults";
 import { sanitizeRealWalletState } from "../lib/wallet/wallet-schema";
 import { bankSyncTransactionId, recordBankSyncTransaction } from "../lib/wallet/wallet-reducers";
@@ -999,6 +1010,121 @@ async function main() {
       if (prevWebhookSecret === undefined) delete process.env.WEBHOOK_SECRET_KEY;
       else process.env.WEBHOOK_SECRET_KEY = prevWebhookSecret;
     }
+  });
+
+  // E2E-14: 6 Lớp Bảo mật Ngân hàng số Tier-1 (Device Binding, Anti-RAT, Dynamic Risk 5 yếu tố, Mule Radar & Panic Lock)
+  await runCase("E2E-14", "Tier-1 Banking Security: Device Binding, Anti-RAT Shield, Dynamic Risk 5 yếu tố, Mule Radar & Panic Lock", async (c) => {
+    socStore.reset();
+
+    // 1. Hardware Device Binding
+    c.ok(!socStore.getSnapshot().trustedDevice.bound, "Mặc định thiết bị mới ở trạng thái chưa định danh");
+    const bound = bindTrustedDevice({ credentialId: "cred-webauthn-001", label: "iPhone 16 Pro (FaceID)" });
+    c.ok(bound.bound && bound.deviceId.startsWith("DEV-"), "Định danh thiết bị phần cứng thành công (DEV-xxxx)");
+    c.ok(socStore.getSnapshot().events.some((e) => e.kind === "DEVICE_BINDING"), "Ghi nhận sự kiện DEVICE_BINDING lên /soc");
+    unbindTrustedDevice();
+    c.ok(!socStore.getSnapshot().trustedDevice.bound, "Gỡ định danh thiết bị trở về trạng thái chưa xác thực");
+
+    // 2. Active Call & Anti-RAT Shield
+    const safeBehavior = evaluateAntiRatSignals({
+      windowSwitchCount: 0,
+      urgentPasteDetected: false,
+      remoteControlOrScreenShare: false,
+      activeCallInProgress: false,
+    });
+    c.ok(!safeBehavior.triggered, "Hành vi bình thường không kích hoạt Anti-RAT");
+
+    const ratBehavior = evaluateAntiRatSignals({
+      windowSwitchCount: 4,
+      urgentPasteDetected: true,
+      remoteControlOrScreenShare: true,
+      activeCallInProgress: false,
+    });
+    c.ok(ratBehavior.triggered, "Phát hiện chuyển đổi cửa sổ bất thường + chia sẻ màn hình (Anti-RAT)");
+    c.eq(ratBehavior.coolingSeconds, ANTI_RAT_COOLING_SECONDS, "Bật khóa ngắt quãng an toàn đúng 15 giây");
+    c.ok(ratBehavior.attestationPrompt.includes("Công an"), "Hiển thị câu cam kết chủ động chống giả danh");
+
+    // 3. Trusted Payees & Mule Radar
+    const knownPayeeRadar = evaluateMuleRadar({
+      accountNumber: "103884328541",
+      accountName: "NGUYEN VAN A",
+      blacklist: ["999988887777", "1903xxxx"],
+      isKnownTrustedPayee: true,
+    });
+    c.ok(!knownPayeeRadar.isFirstTimePayee && !knownPayeeRadar.suspicious, "Người nhận Tin cậy không bị cảnh báo lần đầu");
+
+    const mulePayeeRadar = evaluateMuleRadar({
+      accountNumber: "999988887777",
+      accountName: "TAI KHOAN TAM GIU DIEU TRA",
+      commandText: "Chuyển gấp để đồng bộ VNeID",
+      blacklist: ["999988887777", "1903xxxx"],
+      isKnownTrustedPayee: false,
+    });
+    c.ok(mulePayeeRadar.isFirstTimePayee, "Gắn nhãn chính xác Người nhận lần đầu");
+    c.ok(mulePayeeRadar.suspicious && mulePayeeRadar.scoreBoost >= 55, "Mule Radar phát hiện tài khoản trung gian lừa đảo");
+
+    // 4. 5-Factor Dynamic Risk Engine (QĐ 2345 & Thông tư 50 NHNN)
+    const noGeo = {
+      triggered: false,
+      outsideSafeZone: false,
+      distanceMeters: 100,
+      requireGuardianPin: false,
+      upliftToHighRisk: false,
+      reason: null,
+    };
+    const noCurfew = { inCurfewWindow: false, hourVn: 14, delaySeconds: 0, requireBiometric: false, reason: null };
+
+    const lowTier = evaluateDynamicBankingRisk({
+      amountVnd: 2_000_000,
+      dailyCumulativeBeforeVnd: 0,
+      isKnownTrustedPayee: true,
+      geoDecision: noGeo,
+      curfewDecision: noCurfew,
+      aiRiskScore: 8,
+      deviceTrusted: true,
+      muleRadar: knownPayeeRadar,
+    });
+    c.eq(lowTier.tier, "LOW", "Giao dịch 2tr cho người quen an toàn → Rủi ro THẤP (mở VietQR ngay)");
+    c.ok(!lowTier.requireBiometric && lowTier.requireCoolingDelaySeconds === 0, "Rủi ro THẤP không buộc trễ / sinh trắc học");
+
+    const medTier = evaluateDynamicBankingRisk({
+      amountVnd: 12_000_000,
+      dailyCumulativeBeforeVnd: 0,
+      isKnownTrustedPayee: true,
+      geoDecision: noGeo,
+      curfewDecision: noCurfew,
+      aiRiskScore: 10,
+      deviceTrusted: true,
+      muleRadar: knownPayeeRadar,
+    });
+    c.eq(medTier.tier, "MEDIUM", "Giao dịch 12tr (>= 10tr) → Rủi ro TRUNG BÌNH theo TT 50 NHNN");
+    c.ok(medTier.requireBiometric, "Giao dịch >= 10tr bắt buộc Xác thực Sinh trắc học Passkey");
+
+    const highTier = evaluateDynamicBankingRisk({
+      amountVnd: 55_000_000,
+      dailyCumulativeBeforeVnd: 0,
+      isKnownTrustedPayee: false,
+      geoDecision: noGeo,
+      curfewDecision: noCurfew,
+      aiRiskScore: 30,
+      deviceTrusted: false,
+      enforceDeviceBinding: true,
+      antiRat: ratBehavior,
+      muleRadar: mulePayeeRadar,
+    });
+    c.eq(highTier.tier, "HIGH", "Giao dịch 55tr (>= 50tr) + người lạ + Anti-RAT → Rủi ro CAO");
+    c.eq(highTier.requireCoolingDelaySeconds, HIGH_RISK_COOLING_SECONDS, "Kích hoạt khóa trễ suy nghĩ 30 giây");
+    c.ok(highTier.requireGuardianPin && highTier.requireBiometric, "Bắt buộc PIN Người giám hộ + Sinh trắc học");
+    c.ok(highTier.blockedByUnboundDevice, "Tự động khóa giao dịch lớn khi mở trên thiết bị lạ chưa định danh");
+
+    // 5. 1-Tap Panic Lock
+    const panicEv = activatePanicLock("Kiểm thử đóng băng khẩn cấp 1-chạm");
+    c.ok(socStore.getSnapshot().panicLocked, "Panic Lock đóng băng toàn bộ trạng thái thanh toán");
+    c.eq(panicEv.kind, "PANIC_LOCK", "Bắn sự kiện PANIC_LOCK lên luồng SOC");
+    c.eq(panicEv.severity, "CRITICAL", "Xếp mức CRITICAL trên /soc");
+
+    releasePanicLock();
+    c.ok(!socStore.getSnapshot().panicLocked, "Gỡ đóng băng thành công sau khi xác thực chính chủ");
+    socStore.reset();
   });
 
   console.log("\n────────────────────────────────────────────────────────────────────────");

@@ -77,7 +77,7 @@ import FraudOpsDashboard from "@/components/fintech-ops/FraudOpsDashboard";
 import WelcomeOnboarding, { type OnboardingRole } from "@/components/onboarding/WelcomeOnboarding";
 import QuickTour, { type TourStepIndex } from "@/components/onboarding/QuickTour";
 import { markGuideSeen, preferencesStore, setEmbedMode } from "@/lib/preferences/preferences-store";
-import { endCallShield, featureStore, startCallShield } from "@/lib/features/feature-store";
+import { endCallShield, featureStore, startCallShield, useFeatureState } from "@/lib/features/feature-store";
 import { applyCallShieldUplift, assessCallRisk, captionsRevealed } from "@/lib/call-shield/call-shield";
 import { buildQrOpsTicket, QR_DATA_TEXT, qrRecipientLabel } from "@/lib/qr/vietqr-inspector";
 import ThemeController from "@/components/theme/ThemeController";
@@ -122,6 +122,7 @@ import type { SdkEventRecord } from "@/components/sdk/SdkEventInspector";
 // Ẩn số dư, Khóa sinh trắc học thiết bị, Chia tiền nhóm, Nhờ AI kiểm tra giúp, PWA.
 import { buildTransferCommand } from "@/lib/copilot/payment-copilot";
 import {
+  addTrustedPayee,
   createDefaultHubState,
   createRealHubState,
   hubStore,
@@ -145,8 +146,10 @@ import AiCheckHelper from "@/components/hub/AiCheckHelper";
 import SaveTrustedPayeeCta from "@/components/hub/SaveTrustedPayeeCta";
 import AppLockModal from "@/components/security/AppLockModal";
 import AppLockSettings from "@/components/security/AppLockSettings";
+import PanicLockBanner from "@/components/security/PanicLockBanner";
 import TransferSecurityGate from "@/components/security/TransferSecurityGate";
 import {
+  activatePanicLock,
   appendSocEvent,
   createDecoyLinkedAccount,
   evaluateCurfewTimeLock,
@@ -303,6 +306,7 @@ export default function TrustPayApp() {
   const wallet = useWalletState();
   const prefs = usePreferences();
   const soc = useSocState();
+  const features = useFeatureState();
   const todayKey = useTodayKey();
 
   const [geoDecision, setGeoDecision] = useState<GeoFenceDecision | null>(null);
@@ -363,6 +367,8 @@ export default function TrustPayApp() {
   const [qrExternal, setQrExternal] = useState<{ nonce: number; payload: string } | null>(null);
   const [qrGateOpen, setQrGateOpen] = useState(false);
   const [expiredUnlockAt, setExpiredUnlockAt] = useState<number | null>(null);
+  const [antiRatTriggered, setAntiRatTriggered] = useState(false);
+  const [antiRatAttestedSessionId, setAntiRatAttestedSessionId] = useState<string | null>(null);
   const qrExternalNonceRef = useRef(0);
   const pendingHandoffFocusRef = useRef(false);
 
@@ -928,6 +934,23 @@ export default function TrustPayApp() {
         detail: `Danh mục: ${session.category} · Ngân hàng nhận: ${session.payee?.institutionCode ?? "NAPAS 24/7"}`,
         amountVnd: amount,
       });
+      // Tự động lưu Người nhận đã giao dịch thật thành công vào Danh bạ Tin cậy (Verified Payee)
+      if (
+        session.payee &&
+        !isTrustedPayeeSaved(hubStore.getSnapshot(), session.payee.institutionCode, session.payee.accountNumber)
+      ) {
+        addTrustedPayee({
+          id: createClientId("PAY"),
+          label: session.payee.accountName || data(session.analysis.recipient).slice(0, 40) || "Người nhận đã xác thực",
+          relation: "OTHER",
+          institutionCode: session.payee.institutionCode,
+          accountNumber: session.payee.accountNumber,
+          accountName: session.payee.accountName || "",
+          createdAt: nowIso(nowMs),
+          lastUsedAt: nowIso(nowMs),
+          demo: false,
+        });
+      }
     }
     setTransfer((prev) => (prev && prev.id === session.id ? { ...prev, status: "completed" } : prev));
     emitSessionDecision(
@@ -2330,11 +2353,14 @@ export default function TrustPayApp() {
     }
   }, [workspaceHidden, heroShown]);
 
-  // Vòng 3 — chỉ mở chuyển tiền THẬT khi AN TOÀN (đã qua sinh trắc nếu bắt buộc, đã qua Geo-Fence & Giờ giới nghiêm) hoặc Người giám hộ cho phép.
+  // Vòng 3 — chỉ mở chuyển tiền THẬT khi không bị Panic Lock, AN TOÀN (đã qua sinh trắc, Geo-Fence, Giờ giới nghiêm & Anti-RAT) hoặc Người giám hộ cho phép.
   const handoffState: HandoffState = (() => {
     if (!transfer || transfer.status === "cancelled") return { kind: "hidden" };
-    if (transfer.status === "guardian_blocked" || transfer.status === "ops_blocked") {
+    if (soc.panicLocked || transfer.status === "guardian_blocked" || transfer.status === "ops_blocked") {
       return { kind: "locked", reason: "blocked" };
+    }
+    if (antiRatTriggered && antiRatAttestedSessionId !== transfer.id) {
+      return { kind: "locked", reason: "risk" };
     }
     const geoGuardianApproved = Boolean(geoDecision?.triggered) && guardianPinVerifiedSessionId === transfer.id;
     if (geoDecision?.triggered && !geoGuardianApproved) {
@@ -2471,13 +2497,48 @@ export default function TrustPayApp() {
     });
   })();
 
+  const handlePanicLock = () => {
+    if (soc.panicLocked) {
+      window.scrollTo({ top: 0, behavior: "smooth" });
+      showToast({
+        type: "warning",
+        title: "Khóa khẩn cấp đang được kích hoạt",
+        description: "Hoàn tất Sinh trắc học + Mã PIN chính chủ ở thanh đỏ đầu trang để mở đóng băng.",
+      });
+      return;
+    }
+    activatePanicLock("Người dùng kích hoạt Khóa khẩn cấp 1-chạm (Panic Lock) trên thanh Header.");
+    recordAudit("GUARDIAN", { action: "PANIC_LOCK_ACTIVATED", severity: "CRITICAL" });
+    window.scrollTo({ top: 0, behavior: "smooth" });
+    showToast({
+      type: "warning",
+      title: "ĐÃ KÍCH HOẠT KHÓA KHẨN CẤP (PANIC LOCK)",
+      description: "Toàn bộ thanh toán đã đóng băng tức thời và ghi nhận lên Trung tâm SOC (/soc).",
+    });
+  };
+
+  const transferPayeeKnown = Boolean(
+    transfer?.payee &&
+      isTrustedPayeeSaved(hub, transfer.payee.institutionCode, transfer.payee.accountNumber),
+  );
+  const deviceTrusted = Boolean(soc.trustedDevice.bound || hub.appLock.passkeyId);
+
   const resultPanel = (
     <>
-      {transfer && !isAnalyzing && (geoDecision?.triggered || curfewDecision?.inCurfewWindow) && (
+      {transfer && !isAnalyzing && (
         <TransferSecurityGate
           key={transfer.id}
           sessionId={transfer.id}
           amountVnd={transfer.analysis.parsedAmount}
+          dailyCumulativeBeforeVnd={dailyOutflow ?? 0}
+          aiRiskScore={transfer.analysis.scamReport.riskScore}
+          commandText={transfer.commandText}
+          recipientAccountNumber={transfer.payee?.accountNumber ?? null}
+          recipientAccountName={transfer.payee?.accountName ?? transfer.analysis.recipient}
+          blacklist={wallet.blacklist}
+          isKnownTrustedPayee={transferPayeeKnown}
+          activeCallInProgress={features.callShield.active}
+          deviceTrusted={deviceTrusted}
           geoDecision={
             geoDecision ?? {
               triggered: false,
@@ -2500,6 +2561,7 @@ export default function TrustPayApp() {
           biometricVerified={transfer.biometricVerified}
           guardianPinVerified={guardianPinVerifiedSessionId === transfer.id}
           curfewTimerCompleted={curfewTimerCompletedSessionId === transfer.id}
+          antiRatAttested={antiRatAttestedSessionId === transfer.id}
           onGuardianPinVerified={() => {
             setGuardianPinVerifiedSessionId(transfer.id);
             recordAudit("GUARDIAN", {
@@ -2509,12 +2571,25 @@ export default function TrustPayApp() {
             showToast({
               type: "success",
               title: "Đã xác thực Mã PIN Người giám hộ",
-              description: "Đã mở khóa giao dịch ngoài Vùng an toàn.",
+              description: "Đã mở khóa giao dịch bảo vệ nâng cao.",
             });
           }}
           onCurfewTimerCompleted={() => {
             setCurfewTimerCompletedSessionId(transfer.id);
           }}
+          onAntiRatAttested={() => {
+            setAntiRatAttestedSessionId(transfer.id);
+            recordAudit("GUARDIAN", {
+              decision: "ANTI_RAT_ATTESTED",
+              amountBand: amountBand(transfer.analysis.parsedAmount),
+            });
+            showToast({
+              type: "info",
+              title: "Đã ghi nhận xác nhận chủ động (Anti-RAT)",
+              description: "Bạn có thể tiếp tục hoàn tất giao dịch nếu các điều kiện khác đã an toàn.",
+            });
+          }}
+          onAntiRatTriggeredChange={setAntiRatTriggered}
           onRequestBiometric={() => handleRequestTransferBiometric()}
         />
       )}
@@ -2979,6 +3054,8 @@ export default function TrustPayApp() {
           isBankLinked={isBankLinked}
           demoMode={prefs.demoMode}
           onToggleDemoMode={handleToggleDemoMode}
+          panicLocked={soc.panicLocked}
+          onPanicLock={handlePanicLock}
         />
       )}
 
@@ -2989,6 +3066,15 @@ export default function TrustPayApp() {
             : "mx-auto flex w-full max-w-7xl flex-1 flex-col px-4 py-6 pb-28 sm:px-6 lg:px-8"
         }
       >
+        <PanicLockBanner
+          onUnlocked={() =>
+            showToast({
+              type: "success",
+              title: "Đã gỡ Khóa khẩn cấp (Panic Lock)",
+              description: "Tài khoản đã xác thực Sinh trắc học + Mã PIN chính chủ và hoạt động trở lại.",
+            })
+          }
+        />
         {easyMode ? (
           /* Vòng 4 — ✨ Chế độ Đơn giản (Easy Mode): chữ to, 3 nút hành động khổng lồ */
           <EasyHome
